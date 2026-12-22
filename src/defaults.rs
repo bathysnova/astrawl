@@ -1,0 +1,50 @@
+//! Every value used when the configuration does not say otherwise.
+//!
+//! They are part of the binary and not of each node's options, so that all the
+//! nodes of a cluster behave the same.
+
+use std::time::Duration;
+
+use crate::connect::{Transport, Verification};
+use crate::proto::gnmi::Encoding;
+
+/// Port registered by IANA for gNMI. Many devices listen elsewhere.
+pub const PORT: u16 = 9339;
+
+/// TLS, verified against the system authorities.
+pub const TRANSPORT: Transport = Transport::Tls {
+    verification: Verification::SystemRoots,
+    server_name: None,
+    identity: None,
+};
+
+/// Encoding asked from targets.
+pub const ENCODING: Encoding = Encoding::Proto;
+
+/// Time between two samples.
+pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Time allowed to establish a connection.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Largest gNMI message accepted. A single notification can exceed the 4 MiB
+/// gRPC default on large devices.
+pub const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+
+/// Shortest time between two HTTP/2 pings.
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Time a ping may stay unanswered before the link is declared dead.
+pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A subscription is stalled after this many sample intervals without data.
+pub const STALL_INTERVALS: u32 = 3;
+
+/// Shortest sample interval the stall detection is computed from.
+pub const STALL_MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// First delay before reconnecting.
+pub const RETRY_MIN: Duration = Duration::from_millis(100);
+
+/// Longest delay before reconnecting.
+pub const RETRY_MAX: Duration = Duration::from_secs(10);

@@ -11,15 +11,13 @@ use tonic::Code;
 
 use crate::backoff::Backoff;
 use crate::connect::{Credentials, Transport, connect};
+use crate::defaults;
 use crate::output;
 use crate::proto::gnmi::g_nmi_client::GNmiClient;
 use crate::proto::gnmi::{
     Encoding, Path, SubscribeRequest, Subscription, SubscriptionList, SubscriptionMode,
     subscribe_request, subscribe_response, subscription_list,
 };
-
-/// A single notification can exceed the 4 MiB gRPC default on large devices.
-const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -46,13 +44,13 @@ impl Timing {
     /// connections which ping repeatedly while they have nothing to send.
     pub fn for_sample_interval(sample_interval: Duration) -> Self {
         Self {
-            keepalive_interval: sample_interval.max(Duration::from_secs(10)),
-            keepalive_timeout: Duration::from_secs(5),
+            keepalive_interval: sample_interval.max(defaults::KEEPALIVE_INTERVAL),
+            keepalive_timeout: defaults::KEEPALIVE_TIMEOUT,
             stall_timeout: sample_interval
-                .max(Duration::from_secs(5))
-                .saturating_mul(3),
-            retry_min: Duration::from_millis(100),
-            retry_max: Duration::from_secs(10),
+                .max(defaults::STALL_MIN_INTERVAL)
+                .saturating_mul(defaults::STALL_INTERVALS),
+            retry_min: defaults::RETRY_MIN,
+            retry_max: defaults::RETRY_MAX,
         }
     }
 }
@@ -149,7 +147,7 @@ async fn session(
     received: &mut bool,
 ) -> Result<(), BoxError> {
     let channel = connect(&request.address, &request.transport, &request.timing).await?;
-    let mut client = GNmiClient::new(channel).max_decoding_message_size(MAX_MESSAGE_SIZE);
+    let mut client = GNmiClient::new(channel).max_decoding_message_size(defaults::MAX_MESSAGE_SIZE);
 
     // The request side stays open: some targets treat its end as a cancellation.
     let requests = tokio_stream::once(subscribe_message(request)).chain(tokio_stream::pending());

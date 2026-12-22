@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use astrawl::collect::{Request, Timing, collect, keep_collecting};
 use astrawl::connect::{ClientIdentity, Credentials, Transport, Verification};
+use astrawl::defaults;
 use astrawl::path;
 use astrawl::proto::gnmi::{Encoding, Path};
 use clap::{Parser, ValueEnum};
@@ -28,12 +29,12 @@ struct Args {
     #[arg(long, default_value = "")]
     origin: String,
 
-    /// Encoding asked from the target
-    #[arg(long, value_enum, default_value_t = EncodingArg::Proto)]
-    encoding: EncodingArg,
+    /// Encoding asked from the target [default: proto]
+    #[arg(long, value_enum)]
+    encoding: Option<EncodingArg>,
 
     /// Seconds between two samples
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = defaults::SAMPLE_INTERVAL.as_secs())]
     sample_interval: u64,
 
     /// Stop after receiving the current state
@@ -143,7 +144,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         transport,
         credentials,
         paths,
-        encoding: args.encoding.into(),
+        encoding: args.encoding.map_or(defaults::ENCODING, Encoding::from),
         sample_interval,
         once: args.once,
         timing: Timing::for_sample_interval(sample_interval),

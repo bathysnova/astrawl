@@ -3,7 +3,6 @@
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
@@ -24,13 +23,12 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 use tower::service_fn;
 
 use crate::collect::Timing;
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+use crate::defaults;
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
 /// Protection of the connection to a target.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transport {
     /// TLS.
     Tls {
@@ -47,7 +45,7 @@ pub enum Transport {
 }
 
 /// How the certificate of a target is checked.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verification {
     /// Against the authorities trusted by the system.
     SystemRoots,
@@ -59,7 +57,7 @@ pub enum Verification {
 }
 
 /// A PEM certificate chain and its private key.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ClientIdentity {
     /// Certificate chain, leaf first.
     pub certificate: Vec<u8>,
@@ -147,7 +145,7 @@ pub(crate) async fn connect(
 
 fn endpoint(url: String, timing: &Timing) -> Result<Endpoint, tonic::transport::Error> {
     Ok(Endpoint::from_shared(url)?
-        .connect_timeout(CONNECT_TIMEOUT)
+        .connect_timeout(defaults::CONNECT_TIMEOUT)
         .http2_keep_alive_interval(timing.keepalive_interval)
         .keep_alive_timeout(timing.keepalive_timeout))
 }

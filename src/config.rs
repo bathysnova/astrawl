@@ -10,9 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize, Serializer, ser};
+use serde::{Deserialize, Serialize, Serializer, de, ser};
+use serde_json::{Map, Value};
 
-use crate::connect::Transport;
+use crate::connect::{ClientIdentity, Transport};
 use crate::proto::gnmi::Encoding;
 
 pub use resolve::{Problem, ResolveError, ResolvedSubscriptionList, ResolvedTarget};
@@ -38,7 +39,7 @@ pub struct Config {
 ///
 /// Unset values are inherited. Lists add up, without duplicates.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Settings {
     /// Port the target listens on.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -75,19 +76,50 @@ pub struct Settings {
 impl Settings {
     /// Every secret held, to seal or open them.
     pub(crate) fn secrets_mut(&mut self) -> impl Iterator<Item = &mut Secret> {
-        let key = match &mut self.transport {
-            Some(Transport::Tls {
-                identity: Some(identity),
-                ..
-            }) => Some(&mut identity.key),
-            _ => None,
-        };
+        let key = identity_mut(&mut self.transport).map(|identity| &mut identity.key);
         self.password.iter_mut().chain(key)
+    }
+
+    /// Hides every secret, before showing the settings to someone.
+    pub(crate) fn redact(&mut self) {
+        for secret in self.secrets_mut() {
+            *secret = Secret::redacted();
+        }
+    }
+
+    /// Puts back the secrets of `old` where these settings hold redacted ones,
+    /// so that what was shown can be sent back without knowing them.
+    pub(crate) fn restore_secrets(&mut self, old: &Settings) {
+        let redacted = Secret::redacted();
+        if self.password.as_ref() == Some(&redacted) && old.password.is_some() {
+            self.password.clone_from(&old.password);
+        }
+        if let (Some(new), Some(old)) =
+            (identity_mut(&mut self.transport), identity(&old.transport))
+            && new.key == redacted
+        {
+            new.key.clone_from(&old.key);
+        }
+    }
+}
+
+fn identity(transport: &Option<Transport>) -> Option<&ClientIdentity> {
+    match transport {
+        Some(Transport::Tls { identity, .. }) => identity.as_ref(),
+        _ => None,
+    }
+}
+
+fn identity_mut(transport: &mut Option<Transport>) -> Option<&mut ClientIdentity> {
+    match transport {
+        Some(Transport::Tls { identity, .. }) => identity.as_mut(),
+        _ => None,
     }
 }
 
 /// A device to collect from.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Map<String, Value>")]
 pub struct Target {
     /// Host name or IP address, without a port. It cannot be inherited.
     pub address: String,
@@ -99,8 +131,30 @@ pub struct Target {
     pub settings: Settings,
 }
 
+/// Written by hand because serde cannot both flatten the settings and reject
+/// unknown fields.
+impl TryFrom<Map<String, Value>> for Target {
+    type Error = serde_json::Error;
+
+    fn try_from(mut fields: Map<String, Value>) -> Result<Self, Self::Error> {
+        let address = fields
+            .remove("address")
+            .ok_or_else(|| de::Error::missing_field("address"))?;
+        let templates = fields.remove("templates");
+        Ok(Self {
+            address: serde_json::from_value(address)?,
+            templates: templates
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default(),
+            settings: serde_json::from_value(Value::Object(fields))?,
+        })
+    }
+}
+
 /// Data to collect with one gNMI `Subscribe` call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubscriptionList {
     /// Path strings, such as `/interfaces/interface[name=ethernet-1/1]/state`.
     pub paths: Vec<String>,
@@ -134,7 +188,7 @@ pub enum Mode {
 /// When a `STREAM` subscription list sends data, mirroring the protobuf enum of the
 /// same name with the settings each value uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
 pub enum SubscriptionMode {
     /// `TARGET_DEFINED`: as the target sees fit for each path.
     TargetDefined,
@@ -192,6 +246,11 @@ impl Secret {
     /// Wraps a sensitive value.
     pub fn new(value: impl Into<String>) -> Self {
         Self(SecretForm::Clear(value.into()))
+    }
+
+    /// Stands for a secret which is not shown, written `{"sealed": ""}`.
+    pub(crate) fn redacted() -> Self {
+        Self::from_sealed(String::new())
     }
 
     /// An encrypted value, as only the store produces.

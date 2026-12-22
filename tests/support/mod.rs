@@ -4,6 +4,8 @@
 #![allow(dead_code)]
 
 pub mod client;
+pub mod directory;
+pub mod node;
 pub mod proxy;
 
 use std::net::SocketAddr;

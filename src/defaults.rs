@@ -3,6 +3,7 @@
 //! They are part of the binary and not of each node's options, so that all the
 //! nodes of a cluster behave the same.
 
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use crate::connect::{Transport, Verification};
@@ -61,3 +62,15 @@ pub const RETRY_MIN: Duration = Duration::from_millis(100);
 
 /// Longest delay before reconnecting.
 pub const RETRY_MAX: Duration = Duration::from_secs(10);
+
+/// Data directory of a node.
+pub const DATA_DIR: &str = "/var/lib/astrawl";
+
+/// Where the API listens: the local machine only, unless asked otherwise.
+pub const API_LISTEN: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 7443);
+
+/// Names the generated API certificate is always valid for.
+pub const API_NAMES: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+/// Time a client has to complete the TLS handshake.
+pub const API_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);

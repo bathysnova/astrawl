@@ -32,7 +32,7 @@ type BoxError = Box<dyn Error + Send + Sync>;
 
 /// Protection of the connection to a target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Transport {
     /// TLS.
     Tls {
@@ -63,6 +63,7 @@ pub enum Verification {
 
 /// A PEM certificate chain and its private key.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientIdentity {
     /// Certificate chain, leaf first.
     pub certificate: String,

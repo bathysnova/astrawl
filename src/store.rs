@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, Name, Output, Problem, Settings, SubscriptionList, Target};
+use crate::config::{Config, Name, Output, Problem, Secret, Settings, SubscriptionList, Target};
 use crypto::Key;
 
 /// Version of the layout of `config.json`.
@@ -229,6 +229,55 @@ impl Store {
             document,
             _lock: lock,
         })
+    }
+
+    /// Whether a data directory already holds a configuration.
+    pub fn exists(directory: &Path) -> bool {
+        directory.join(CONFIG_FILE).exists()
+    }
+
+    /// Writes the configuration, even empty, if the directory has none yet.
+    pub fn initialize(&mut self) -> Result<(), StoreError> {
+        if Self::exists(&self.directory) {
+            return Ok(());
+        }
+        self.save(&self.document)
+    }
+
+    /// Reads a file of the data directory, if it exists.
+    pub(crate) fn read_file(&self, name: &str) -> Result<Option<String>, StoreError> {
+        let path = self.directory.join(name);
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(StoreError::Io(path, error)),
+        }
+    }
+
+    /// Atomically writes a file of the data directory, readable by its owner.
+    pub(crate) fn write_file(&self, name: &str, text: &str) -> Result<(), StoreError> {
+        let path = self.directory.join(name);
+        write_atomically(&path, text.as_bytes()).map_err(|e| StoreError::Io(path, e))
+    }
+
+    /// Encrypts a text with the key of the node.
+    pub(crate) fn seal(&self, clear: &str) -> Result<String, StoreError> {
+        let mut secret = Secret::new(clear);
+        self.key.seal(&mut secret)?;
+        secret
+            .sealed()
+            .map(str::to_owned)
+            .ok_or(StoreError::Encryption)
+    }
+
+    /// Decrypts what [`Store::seal`] produced.
+    pub(crate) fn unseal(&self, sealed: &str) -> Result<String, StoreError> {
+        let mut secret = Secret::from_sealed(sealed.trim().to_owned());
+        self.key.open(&mut secret)?;
+        secret
+            .expose()
+            .map(str::to_owned)
+            .ok_or(StoreError::WrongKey)
     }
 
     /// The current configuration.

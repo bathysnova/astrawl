@@ -112,6 +112,21 @@ fn period(mode: Mode) -> Option<Duration> {
     }
 }
 
+/// An error followed by its causes, as transport errors hide them. Causes which
+/// only repeat what is already said are skipped.
+pub fn describe(error: &dyn Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        let message = error.to_string();
+        if !text.contains(&message) {
+            text = format!("{text}: {message}");
+        }
+        cause = error.source();
+    }
+    text
+}
+
 /// Why a subscription list stopped.
 #[derive(Debug)]
 pub enum CollectError {

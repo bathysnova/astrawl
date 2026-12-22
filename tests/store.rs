@@ -1,9 +1,10 @@
 //! The configuration saved on disk.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 use std::time::Duration;
 
 use astrawl::config::{
@@ -13,39 +14,7 @@ use astrawl::connect::{ClientIdentity, Transport, Verification};
 use astrawl::proto::gnmi::Encoding;
 use astrawl::store::{Store, StoreError};
 use serde_json::Value;
-
-/// A directory removed when dropped.
-struct Directory(PathBuf);
-
-impl Directory {
-    fn new() -> Self {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let number = COUNT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("astrawl-store-{}-{number}", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        let _ = fs::remove_dir_all(&path);
-        Self(path)
-    }
-
-    fn open(&self) -> Store {
-        Store::open(&self.0, None).expect("open the store")
-    }
-
-    fn saved(&self) -> String {
-        fs::read_to_string(self.0.join("config.json")).expect("saved configuration")
-    }
-
-    fn object(&self, kind: &str, name: &str) -> Value {
-        let saved: Value = serde_json::from_str(&self.saved()).expect("JSON");
-        saved[kind][name].clone()
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use support::directory::Directory;
 
 fn names(names: &[&str]) -> BTreeSet<Name> {
     names.iter().map(|&n| n.to_owned()).collect()

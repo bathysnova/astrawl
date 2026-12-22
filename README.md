@@ -28,6 +28,10 @@ excellent gNMI client and collector. It is an independent project, not a fork,
 and is not affiliated with gNMIc or OpenConfig. It focuses on the collector use
 case and revisits the clustering design from the ground up.
 
+## Use of AI
+
+For transparency: Astrawl is developed with the help of AI coding assistants.
+
 ## License
 
 [Apache-2.0](LICENSE)

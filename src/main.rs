@@ -260,7 +260,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         if once {
             return attempt_target(target, Timing::default(), samples).await;
         }
-        let on_retry: OnRetry = Arc::new(|subscription_list, error, delay| {
+        let on_retry: OnRetry = Arc::new(|_, subscription_list, error, delay| {
             eprintln!(
                 "{subscription_list}: {}; retrying in {delay:.1?}",
                 describe(error)

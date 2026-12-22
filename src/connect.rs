@@ -73,7 +73,7 @@ impl fmt::Debug for ClientIdentity {
 }
 
 /// Username and password, sent as gRPC metadata with each call.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
     /// Account on the target.
     pub username: String,

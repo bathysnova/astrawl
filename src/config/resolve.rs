@@ -13,7 +13,7 @@ use crate::path;
 use crate::proto::gnmi::{Encoding, Path};
 
 /// A target with everything it inherits, ready to be collected.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedTarget {
     /// Name in the configuration.
     pub name: Name,
@@ -32,7 +32,7 @@ pub struct ResolvedTarget {
 }
 
 /// A subscription list of a given target.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedSubscriptionList {
     /// Name in the configuration.
     pub name: Name,

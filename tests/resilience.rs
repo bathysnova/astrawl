@@ -45,7 +45,7 @@ fn impatient() -> Timing {
 fn start(target: ResolvedTarget, timing: Timing) -> Collector {
     let (sender, notifications) = mpsc::channel(1024);
     let (retried, retries) = mpsc::unbounded_channel();
-    let on_retry: OnRetry = Arc::new(move |subscription_list, error, delay| {
+    let on_retry: OnRetry = Arc::new(move |_, subscription_list, error, delay| {
         let _ = retried.send(Retry {
             subscription_list: subscription_list.to_owned(),
             error: error.to_string(),

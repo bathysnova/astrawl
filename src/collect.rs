@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_stream::StreamExt;
@@ -18,11 +18,11 @@ use tonic::transport::Channel;
 
 use crate::backoff::Backoff;
 use crate::config::{Mode, Name, ResolvedSubscriptionList, ResolvedTarget, SubscriptionMode};
-use crate::connect::{Keepalive, channel};
+use crate::connect::{Credentials, Keepalive, Transport, channel};
 use crate::defaults;
 use crate::proto::gnmi::g_nmi_client::GNmiClient;
 use crate::proto::gnmi::{
-    Notification, SubscribeRequest, Subscription, SubscriptionList,
+    Encoding, Notification, SubscribeRequest, Subscription, SubscriptionList,
     SubscriptionMode as ProtoSubscriptionMode, subscribe_request, subscribe_response,
     subscription_list,
 };
@@ -79,7 +79,7 @@ impl Timing {
 
     /// Pings are never more frequent than the data: common gRPC servers close
     /// connections which ping repeatedly while they have nothing to send.
-    fn keepalive(&self, target: &ResolvedTarget) -> Keepalive {
+    pub(crate) fn keepalive(&self, target: &ResolvedTarget) -> Keepalive {
         let interval = self.keepalive_interval.unwrap_or_else(|| {
             target
                 .subscription_lists
@@ -146,8 +146,9 @@ impl Error for CollectError {
     }
 }
 
-/// Told the subscription list which failed, why, and when the next attempt is.
-pub type OnRetry = Arc<dyn Fn(&str, &CollectError, Duration) + Send + Sync>;
+/// Told the target and subscription list which failed, why, and when the next
+/// attempt is.
+pub type OnRetry = Arc<dyn Fn(&str, &str, &CollectError, Duration) + Send + Sync>;
 
 /// Collects every subscription list of a target, reconnecting after failures, and
 /// sends what arrives to `notifications`.
@@ -191,14 +192,15 @@ async fn run(
 
     // Aborts the remaining subscription lists when dropped.
     let mut tasks = JoinSet::new();
-    for index in 0..target.subscription_lists.len() {
-        let call = Call {
-            channel: channel.clone(),
-            target: target.clone(),
-            index,
-            timing: timing.clone(),
-            notifications: notifications.clone(),
-        };
+    let connection = Arc::new(Connection::from(&*target));
+    for list in &target.subscription_lists {
+        let (call, _) = Call::new(
+            channel.clone(),
+            connection.clone(),
+            list.clone(),
+            timing.clone(),
+            notifications.clone(),
+        );
         tasks.spawn(call.keep(on_retry.clone()));
     }
     while let Some(finished) = tasks.join_next().await {
@@ -207,23 +209,66 @@ async fn run(
     Ok(())
 }
 
+/// What the subscription lists of a target share: changing any of it requires
+/// subscribing again to all of them.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Connection {
+    name: Name,
+    address: String,
+    transport: Transport,
+    credentials: Option<Credentials>,
+    encoding: Encoding,
+    retry_max: Duration,
+}
+
+impl From<&ResolvedTarget> for Connection {
+    fn from(target: &ResolvedTarget) -> Self {
+        Self {
+            name: target.name.clone(),
+            address: target.address.clone(),
+            transport: target.transport.clone(),
+            credentials: target.credentials.clone(),
+            encoding: target.encoding,
+            retry_max: target.retry_max,
+        }
+    }
+}
+
 /// One subscription list of a target.
-struct Call {
+pub(crate) struct Call {
     channel: Channel,
-    target: Arc<ResolvedTarget>,
-    index: usize,
+    connection: Arc<Connection>,
+    list: ResolvedSubscriptionList,
+    /// Can change without subscribing again.
+    outputs: watch::Receiver<Arc<BTreeSet<Name>>>,
     timing: Timing,
     notifications: mpsc::Sender<TargetNotification>,
 }
 
 impl Call {
-    fn subscription_list(&self) -> &ResolvedSubscriptionList {
-        &self.target.subscription_lists[self.index]
+    /// Also returns what changes the outputs of the data still to come.
+    pub(crate) fn new(
+        channel: Channel,
+        connection: Arc<Connection>,
+        list: ResolvedSubscriptionList,
+        timing: Timing,
+        notifications: mpsc::Sender<TargetNotification>,
+    ) -> (Self, watch::Sender<Arc<BTreeSet<Name>>>) {
+        let (sender, outputs) = watch::channel(Arc::new(list.outputs.clone()));
+        let call = Self {
+            channel,
+            connection,
+            list,
+            outputs,
+            timing,
+            notifications,
+        };
+        (call, sender)
     }
 
     /// Attempts until success, or once without `on_retry`.
-    async fn keep(self, on_retry: Option<OnRetry>) -> Result<(), CollectError> {
-        let mut backoff = Backoff::new(self.timing.retry_min, self.target.retry_max);
+    pub(crate) async fn keep(self, on_retry: Option<OnRetry>) -> Result<(), CollectError> {
+        let mut backoff = Backoff::new(self.timing.retry_min, self.connection.retry_max);
         loop {
             let mut received = false;
             let error = match self.attempt(&mut received).await {
@@ -241,7 +286,7 @@ impl Call {
                 backoff.saturate();
             }
             let delay = backoff.delay();
-            on_retry(&self.subscription_list().name, &error, delay);
+            on_retry(&self.connection.name, &self.list.name, &error, delay);
             tokio::time::sleep(delay).await;
         }
     }
@@ -249,16 +294,16 @@ impl Call {
     /// One `Subscribe` call. `received` is set once the target has sent
     /// something.
     async fn attempt(&self, received: &mut bool) -> Result<(), CollectError> {
-        let subscription_list = self.subscription_list();
+        let list = &self.list;
         let mut client = GNmiClient::new(self.channel.clone())
             .max_decoding_message_size(defaults::MAX_MESSAGE_SIZE);
 
         // The request side stays open: some targets treat its end as a
         // cancellation.
-        let requests = tokio_stream::once(request(&self.target, subscription_list))
+        let requests = tokio_stream::once(request(self.connection.encoding, list))
             .chain(tokio_stream::pending());
         let mut call = tonic::Request::new(requests);
-        if let Some(credentials) = &self.target.credentials {
+        if let Some(credentials) = &self.connection.credentials {
             credentials
                 .apply(call.metadata_mut())
                 .map_err(CollectError::Target)?;
@@ -267,19 +312,18 @@ impl Call {
         // The initial state is always expected, whatever the mode.
         let initial = self
             .timing
-            .stall_after(period(subscription_list.mode).unwrap_or(defaults::SAMPLE_INTERVAL));
+            .stall_after(period(list.mode).unwrap_or(defaults::SAMPLE_INTERVAL));
         let mut stall = Some(initial);
         let mut responses = expect(stall, client.subscribe(call)).await?.into_inner();
 
-        let outputs = Arc::new(subscription_list.outputs.clone());
         while let Some(response) = expect(stall, responses.message()).await? {
             *received = true;
             match response.response {
                 Some(subscribe_response::Response::Update(notification)) => {
                     let item = TargetNotification {
-                        target: self.target.name.clone(),
-                        subscription_list: subscription_list.name.clone(),
-                        outputs: outputs.clone(),
+                        target: self.connection.name.clone(),
+                        subscription_list: list.name.clone(),
+                        outputs: self.outputs.borrow().clone(),
                         notification,
                     };
                     self.notifications
@@ -288,10 +332,10 @@ impl Call {
                         .map_err(|_| CollectError::NoReader)?;
                 }
                 Some(subscribe_response::Response::SyncResponse(_)) => {
-                    if subscription_list.mode == Mode::Once {
+                    if list.mode == Mode::Once {
                         return Ok(());
                     }
-                    stall = period(subscription_list.mode).map(|p| self.timing.stall_after(p));
+                    stall = period(list.mode).map(|p| self.timing.stall_after(p));
                 }
                 _ => {}
             }
@@ -325,13 +369,10 @@ fn is_permanent(code: Code) -> bool {
     )
 }
 
-fn request(
-    target: &ResolvedTarget,
-    subscription_list: &ResolvedSubscriptionList,
-) -> SubscribeRequest {
+fn request(encoding: Encoding, list: &ResolvedSubscriptionList) -> SubscribeRequest {
     let nanos = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
     // The mode of each path is ignored by a `ONCE` list.
-    let (list_mode, stream) = match subscription_list.mode {
+    let (list_mode, stream) = match list.mode {
         Mode::Once => (
             subscription_list::Mode::Once,
             SubscriptionMode::TargetDefined,
@@ -362,7 +403,7 @@ fn request(
             None,
         ),
     };
-    let paths = subscription_list
+    let paths = list
         .paths
         .iter()
         .map(|path| Subscription {
@@ -373,16 +414,16 @@ fn request(
             heartbeat_interval: heartbeat_interval.map_or(0, nanos),
         })
         .collect();
-    let list = SubscriptionList {
-        prefix: subscription_list.prefix.clone(),
+    let request = SubscriptionList {
+        prefix: list.prefix.clone(),
         subscription: paths,
         mode: list_mode.into(),
-        encoding: target.encoding.into(),
-        updates_only: subscription_list.updates_only,
+        encoding: encoding.into(),
+        updates_only: list.updates_only,
         ..Default::default()
     };
     SubscribeRequest {
-        request: Some(subscribe_request::Request::Subscribe(list)),
+        request: Some(subscribe_request::Request::Subscribe(request)),
         ..Default::default()
     }
 }

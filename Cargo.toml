@@ -16,3 +16,7 @@ tonic-prost = "0.14.11"
 [build-dependencies]
 protox = "0.10.0"
 tonic-prost-build = "0.14.11"
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
+tokio-stream = { version = "0.1.19", features = ["net"] }

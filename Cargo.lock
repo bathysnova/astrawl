@@ -24,6 +24,8 @@ dependencies = [
  "prost",
  "prost-types",
  "protox",
+ "tokio",
+ "tokio-stream",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",

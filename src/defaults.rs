@@ -86,3 +86,6 @@ pub const API_NAMES: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 
 /// Time a client has to complete the TLS handshake.
 pub const API_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Time the command line waits for a node to answer.
+pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);

@@ -17,6 +17,29 @@ pub fn parse(text: &str) -> Result<Duration, ParseError> {
         .ok_or_else(|| ParseError(text.to_owned()))
 }
 
+/// Writes a duration the way [`parse`] reads it, such as `1m30s`.
+pub fn format(duration: Duration) -> String {
+    let mut rest = duration.as_nanos();
+    let mut text = String::new();
+    for (unit, size) in [
+        ("h", 3_600_000_000_000),
+        ("m", 60_000_000_000),
+        ("s", 1_000_000_000),
+        ("ms", 1_000_000),
+        ("us", 1_000),
+        ("ns", 1),
+    ] {
+        if rest >= size {
+            text.push_str(&std::format!("{}{unit}", rest / size));
+            rest %= size;
+        }
+    }
+    if text.is_empty() {
+        text.push_str("0s");
+    }
+    text
+}
+
 fn total_nanos(mut rest: &str) -> Option<u64> {
     let mut total: u64 = 0;
     let mut previous = u64::MAX;
@@ -91,6 +114,13 @@ mod tests {
             "99999999999999999h",
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn writes_what_it_reads() {
+        for text in ["0s", "7ns", "20ms", "1m30s", "2h"] {
+            assert_eq!(format(parse(text).unwrap()), text);
         }
     }
 }

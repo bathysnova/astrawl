@@ -49,6 +49,11 @@ impl TestNode {
         }
     }
 
+    /// The `host:port` of its API.
+    pub fn address(&self) -> String {
+        self.address.to_string()
+    }
+
     /// Stops the node, releasing its data directory.
     pub async fn stop(self) {
         let _ = self.stop.send(());

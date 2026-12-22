@@ -3,7 +3,8 @@
 A clustered gNMI collector written in Rust.
 
 > **Status: alpha, under construction.** A single node collects from its targets
-> and is configured through its REST API. The cluster does not exist yet.
+> and is configured through its REST API or the command line. The cluster does not
+> exist yet.
 
 ## Goals
 

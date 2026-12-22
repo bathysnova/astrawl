@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 #[derive(clap::Args)]
 pub(crate) struct Args {
     /// Directory holding the configuration of the node
-    #[arg(long, default_value = defaults::DATA_DIR)]
+    #[arg(long, env = "ASTRAWL_DATA_DIR", default_value = defaults::DATA_DIR)]
     data_dir: PathBuf,
 
     /// Key encrypting the secrets [default: `key` in the data directory]

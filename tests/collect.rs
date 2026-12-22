@@ -2,43 +2,66 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use astrawl::collect::{Request, Timing, collect};
+use astrawl::collect::{CollectError, TargetNotification, Timing, attempt_target};
+use astrawl::config::{Mode, ResolvedTarget, SubscriptionMode};
 use astrawl::connect::{ClientIdentity, Credentials, Transport, Verification};
-use astrawl::path;
-use astrawl::proto::gnmi::{Encoding, Path};
+use astrawl::output;
+use astrawl::proto::gnmi::{
+    SubscriptionMode as ProtoSubscriptionMode, subscription_list, typed_value,
+};
+use support::client::{FAST_SAMPLE, attempt, path, subscription_list, target};
 use support::{FakeTarget, PASSWORD, USERNAME};
+use tokio::sync::mpsc;
 
-fn request(target: &FakeTarget, once: bool) -> Request {
-    let elem = path::parse("/interfaces/interface[name=ethernet-1/1]/state").unwrap();
-    Request {
-        address: target.address(),
-        transport: Transport::Plaintext,
-        credentials: None,
-        paths: vec![Path {
-            origin: "openconfig".to_owned(),
-            elem,
-            ..Default::default()
-        }],
-        encoding: Encoding::Proto,
-        sample_interval: Duration::from_millis(10),
-        once,
-        timing: Timing::for_sample_interval(Duration::from_millis(10)),
+/// The sample number carried by the fake target.
+fn number(item: &TargetNotification) -> u64 {
+    match item.notification.update[0]
+        .val
+        .as_ref()
+        .and_then(|v| v.value.as_ref())
+    {
+        Some(typed_value::Value::UintVal(n)) => *n,
+        other => panic!("unexpected value {other:?}"),
     }
 }
 
+async fn receive(receiver: &mut mpsc::Receiver<TargetNotification>) -> TargetNotification {
+    tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("no item in time")
+        .expect("the collection stopped")
+}
+
+/// Starts collecting in the background, without retries.
+fn start(target: ResolvedTarget) -> mpsc::Receiver<TargetNotification> {
+    let (sender, receiver) = mpsc::channel(16);
+    tokio::spawn(async move {
+        attempt_target(Arc::new(target), Timing::default(), sender)
+            .await
+            .map_err(|e| e.to_string())
+    });
+    receiver
+}
+
 #[tokio::test]
-async fn once_prints_the_current_state() {
-    let target = FakeTarget::start().await;
+async fn once_gets_the_current_state() {
+    let fake = FakeTarget::start().await;
+    let target = target(fake.address(), Mode::Once);
+
+    let (notifications, result) = attempt(target).await;
+
+    result.unwrap();
     let mut out = Vec::new();
-
-    collect(&request(&target, true), &mut out).await.unwrap();
-
+    for item in &notifications {
+        output::write_json(&mut out, item).unwrap();
+    }
     assert_eq!(
         String::from_utf8(out).unwrap(),
         concat!(
-            r#"{"origin":"openconfig","path":"/interfaces/interface[name=ethernet-1/1]/state","#,
+            r#"{"path":"/system","source":"leaf","subscription_list":"system","#,
             r#""timestamp":0,"value":0}"#,
             "\n"
         )
@@ -47,31 +70,100 @@ async fn once_prints_the_current_state() {
 
 #[tokio::test]
 async fn a_cut_stream_is_an_error() {
-    let target = FakeTarget::start().await;
-    let request = request(&target, false);
-    let mut out = Vec::new();
+    let fake = FakeTarget::start().await;
+    let mut notifications = start(target(fake.address(), FAST_SAMPLE));
+    receive(&mut notifications).await;
+    receive(&mut notifications).await;
 
-    let cut = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        target.disconnect();
+    fake.disconnect();
+
+    // The collection ends, closing the channel.
+    let ended = async { while notifications.recv().await.is_some() {} };
+    tokio::time::timeout(Duration::from_secs(5), ended)
+        .await
+        .expect("the collection did not end");
+}
+
+#[tokio::test]
+async fn the_request_reflects_the_subscription() {
+    let fake = FakeTarget::start().await;
+    let heartbeat = Duration::from_secs(60);
+    let mut target = target(
+        fake.address(),
+        Mode::Stream(SubscriptionMode::Sample {
+            sample_interval: Duration::from_secs(5),
+            suppress_redundant: true,
+            heartbeat_interval: Some(heartbeat),
+        }),
+    );
+    target.subscription_lists[0].prefix = Some(path("/network"));
+    target.subscription_lists[0].updates_only = true;
+    let _samples = start(target);
+
+    let received = async {
+        while fake.requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     };
-    let limit = Duration::from_secs(5);
-    let (result, ()) = tokio::join!(
-        tokio::time::timeout(limit, collect(&request, &mut out)),
-        cut
-    );
+    tokio::time::timeout(Duration::from_secs(5), received)
+        .await
+        .expect("no request in time");
 
-    let error = result.expect("collect did not return").unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("disconnected by the fake target"),
-        "{error}"
-    );
-    assert!(
-        out.iter().filter(|&&b| b == b'\n').count() > 1,
-        "expected several samples"
-    );
+    let list = fake.requests().remove(0);
+    assert_eq!(list.mode(), subscription_list::Mode::Stream);
+    assert_eq!(list.prefix, Some(path("/network")));
+    assert!(list.updates_only);
+    let requested = &list.subscription[0];
+    assert_eq!(requested.mode(), ProtoSubscriptionMode::Sample);
+    assert_eq!(requested.sample_interval, 5_000_000_000);
+    assert_eq!(requested.heartbeat_interval, 60_000_000_000);
+    assert!(requested.suppress_redundant);
+}
+
+#[tokio::test]
+async fn on_change_sends_when_something_changes() {
+    let fake = FakeTarget::start().await;
+    let mode = Mode::Stream(SubscriptionMode::OnChange {
+        heartbeat_interval: None,
+    });
+    let mut notifications = start(target(fake.address(), mode));
+    assert_eq!(number(&receive(&mut notifications).await), 0);
+
+    let early = tokio::time::timeout(Duration::from_millis(300), notifications.recv()).await;
+    assert!(early.is_err(), "sent without a change");
+
+    fake.change();
+    assert_eq!(number(&receive(&mut notifications).await), 1);
+}
+
+#[tokio::test]
+async fn updates_only_skips_the_initial_state() {
+    let fake = FakeTarget::start().await;
+    let mut target = target(fake.address(), FAST_SAMPLE);
+    target.subscription_lists[0].updates_only = true;
+    let mut notifications = start(target);
+
+    assert_eq!(number(&receive(&mut notifications).await), 1);
+}
+
+#[tokio::test]
+async fn every_subscription_is_collected() {
+    let fake = FakeTarget::start().await;
+    let mut target = target(fake.address(), Mode::Once);
+    target
+        .subscription_lists
+        .push(subscription_list("interfaces", "/interfaces", Mode::Once));
+
+    let (notifications, result) = attempt(target).await;
+
+    result.unwrap();
+    let mut names: Vec<_> = notifications
+        .iter()
+        .map(|s| s.subscription_list.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["interfaces", "system"]);
+    assert!(notifications.iter().all(|s| s.outputs.contains("stdout")));
 }
 
 fn tls(verification: Verification, identity: Option<ClientIdentity>) -> Transport {
@@ -82,63 +174,86 @@ fn tls(verification: Verification, identity: Option<ClientIdentity>) -> Transpor
     }
 }
 
-fn identity(target: &FakeTarget) -> ClientIdentity {
-    let (certificate, key) = target.client_identity().expect("a secure target");
-    ClientIdentity { certificate, key }
+fn authority(fake: &FakeTarget) -> Verification {
+    Verification::Authority(fake.ca_certificate().expect("a secure target"))
 }
 
-/// A one-shot request to a secure target, trusting its authority.
-fn secure_request(target: &FakeTarget, password: &str) -> Request {
-    Request {
-        transport: tls(
-            Verification::Authority(target.ca_certificate().expect("a secure target")),
-            None,
-        ),
+/// A one-shot collection of a secure target, trusting its authority.
+fn secure_target(fake: &FakeTarget, password: &str) -> ResolvedTarget {
+    ResolvedTarget {
+        transport: tls(authority(fake), None),
         credentials: Some(Credentials {
             username: USERNAME.to_owned(),
             password: password.to_owned(),
         }),
-        ..request(target, true)
+        ..target(fake.address(), Mode::Once)
     }
 }
 
 #[tokio::test]
 async fn collects_over_tls_with_credentials() {
-    let target = FakeTarget::start_secure().await;
-    let mut out = Vec::new();
+    let fake = FakeTarget::start_secure().await;
 
-    collect(&secure_request(&target, PASSWORD), &mut out)
-        .await
-        .unwrap();
+    let (notifications, result) = attempt(secure_target(&fake, PASSWORD)).await;
 
-    assert!(!out.is_empty());
+    result.unwrap();
+    assert!(!notifications.is_empty());
 }
 
 #[tokio::test]
 async fn a_wrong_password_is_rejected() {
-    let target = FakeTarget::start_secure().await;
-    let mut out = Vec::new();
+    let fake = FakeTarget::start_secure().await;
 
-    let error = collect(&secure_request(&target, "wrong"), &mut out)
-        .await
-        .unwrap_err();
+    let (_, result) = attempt(secure_target(&fake, "wrong")).await;
 
-    let status = error
-        .downcast_ref::<tonic::Status>()
-        .expect("a gRPC status");
+    let error = result.unwrap_err();
+    let Some(CollectError::Target(status)) = error.downcast_ref::<CollectError>() else {
+        panic!("unexpected error {error:?}");
+    };
     assert_eq!(status.code(), tonic::Code::Unauthenticated);
 }
 
 #[tokio::test]
 async fn an_unknown_authority_is_rejected() {
-    let target = FakeTarget::start_secure().await;
-    let mut request = secure_request(&target, PASSWORD);
+    let fake = FakeTarget::start_secure().await;
+    let mut target = secure_target(&fake, PASSWORD);
     // Only the system authorities, which did not sign the target certificate.
-    request.transport = tls(Verification::SystemRoots, None);
+    target.transport = tls(Verification::SystemRoots, None);
 
-    let error = collect(&request, &mut Vec::new()).await.unwrap_err();
+    let (_, result) = attempt(target).await;
 
+    let error = result.unwrap_err();
     assert!(format!("{error:?}").contains("UnknownIssuer"), "{error:?}");
+}
+
+#[tokio::test]
+async fn skipping_verification_accepts_an_unknown_authority() {
+    let fake = FakeTarget::start_secure().await;
+    let mut target = secure_target(&fake, PASSWORD);
+    target.transport = tls(Verification::Disabled, None);
+
+    let (notifications, result) = attempt(target).await;
+
+    result.unwrap();
+    assert!(!notifications.is_empty());
+}
+
+#[tokio::test]
+async fn mutual_tls_requires_the_client_certificate() {
+    let fake = FakeTarget::start_mutual_tls().await;
+    let (certificate, key) = fake.client_identity().expect("a secure target");
+    let identity = ClientIdentity { certificate, key };
+
+    // With and without server verification, which use different TLS stacks.
+    for verification in [authority(&fake), Verification::Disabled] {
+        let mut target = secure_target(&fake, PASSWORD);
+
+        target.transport = tls(verification.clone(), None);
+        assert!(attempt(target.clone()).await.1.is_err());
+
+        target.transport = tls(verification, Some(identity.clone()));
+        attempt(target).await.1.unwrap();
+    }
 }
 
 #[test]
@@ -149,33 +264,4 @@ fn the_password_is_not_printed() {
     };
 
     assert!(!format!("{credentials:?}").contains(PASSWORD));
-}
-
-#[tokio::test]
-async fn skipping_verification_accepts_an_unknown_authority() {
-    let target = FakeTarget::start_secure().await;
-    let mut request = secure_request(&target, PASSWORD);
-    request.transport = tls(Verification::Disabled, None);
-    let mut out = Vec::new();
-
-    collect(&request, &mut out).await.unwrap();
-
-    assert!(!out.is_empty());
-}
-
-#[tokio::test]
-async fn mutual_tls_requires_the_client_certificate() {
-    let target = FakeTarget::start_mutual_tls().await;
-    let authority = Verification::Authority(target.ca_certificate().expect("a secure target"));
-
-    // With and without server verification, which use different TLS stacks.
-    for verification in [authority, Verification::Disabled] {
-        let mut request = secure_request(&target, PASSWORD);
-
-        request.transport = tls(verification.clone(), None);
-        assert!(collect(&request, &mut Vec::new()).await.is_err());
-
-        request.transport = tls(verification, Some(identity(&target)));
-        collect(&request, &mut Vec::new()).await.unwrap();
-    }
 }

@@ -12,7 +12,7 @@ use std::time::Duration;
 use crate::connect::Transport;
 use crate::proto::gnmi::Encoding;
 
-pub use resolve::{ResolveError, ResolvedSubscription, ResolvedTarget};
+pub use resolve::{ResolveError, ResolvedSubscriptionList, ResolvedTarget};
 
 /// Identifier of an object, unique among objects of the same kind.
 pub type Name = String;
@@ -25,7 +25,7 @@ pub struct Config {
     /// The devices to collect from.
     pub targets: BTreeMap<Name, Target>,
     /// The data to collect.
-    pub subscriptions: BTreeMap<Name, Subscription>,
+    pub subscription_lists: BTreeMap<Name, SubscriptionList>,
     /// The destinations of the data.
     pub outputs: BTreeMap<Name, Output>,
 }
@@ -48,9 +48,9 @@ pub struct Settings {
     pub encoding: Option<Encoding>,
     /// Longest delay before reconnecting.
     pub retry_max: Option<Duration>,
-    /// Subscriptions to collect.
-    pub subscriptions: BTreeSet<Name>,
-    /// Outputs of the subscriptions which do not name their own.
+    /// Subscription lists to collect.
+    pub subscription_lists: BTreeSet<Name>,
+    /// Outputs of the subscription lists which do not name their own.
     pub outputs: BTreeSet<Name>,
 }
 
@@ -67,14 +67,14 @@ pub struct Target {
 
 /// Data to collect with one gNMI `Subscribe` call.
 #[derive(Debug, Clone)]
-pub struct Subscription {
+pub struct SubscriptionList {
     /// Path strings, such as `/interfaces/interface[name=ethernet-1/1]/state`.
     pub paths: Vec<String>,
     /// Schema origin of the prefix and paths.
     pub origin: Option<String>,
     /// Path the other paths are relative to.
     pub prefix: Option<String>,
-    /// When the target sends data.
+    /// How the data is served.
     pub mode: Mode,
     /// Only send changes, without the initial state.
     pub updates_only: bool,
@@ -82,27 +82,37 @@ pub struct Subscription {
     pub outputs: BTreeSet<Name>,
 }
 
-/// When the target sends data.
+/// How a subscription list is served, mirroring `SubscriptionList.Mode`. `POLL` is
+/// not supported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// The current state, once.
+    /// `ONCE`: the current state, once.
     Once,
-    /// Periodically.
-    Sample {
-        /// Time between two samples.
-        interval: Duration,
-        /// Skip values which did not change since the previous sample.
-        suppress_redundant: bool,
-        /// Send unchanged values anyway after this long.
-        heartbeat: Option<Duration>,
-    },
-    /// When a value changes.
+    /// `STREAM`: values sent over time.
+    Stream(SubscriptionMode),
+}
+
+/// When a `STREAM` subscription list sends data, mirroring the protobuf enum of the
+/// same name with the settings each value uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubscriptionMode {
+    /// `TARGET_DEFINED`: as the target sees fit for each path.
+    TargetDefined,
+    /// `ON_CHANGE`: when a value changes.
     OnChange {
         /// Send unchanged values anyway after this long.
-        heartbeat: Option<Duration>,
+        heartbeat_interval: Option<Duration>,
     },
-    /// As the target sees fit for each path.
-    TargetDefined,
+    /// `SAMPLE`: periodically.
+    Sample {
+        /// Time between two samples.
+        sample_interval: Duration,
+        /// Skip values which did not change since the previous sample.
+        suppress_redundant: bool,
+        /// With `suppress_redundant`, send unchanged values anyway after this
+        /// long.
+        heartbeat_interval: Option<Duration>,
+    },
 }
 
 /// A destination of the collected data.

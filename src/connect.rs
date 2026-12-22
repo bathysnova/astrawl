@@ -3,8 +3,10 @@
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
+use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::client::danger::{
@@ -22,7 +24,6 @@ use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Uri};
 use tower::service_fn;
 
-use crate::collect::Timing;
 use crate::defaults;
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -107,11 +108,23 @@ impl Credentials {
     }
 }
 
-/// Opens a connection to `address`, given as `host:port`.
-pub(crate) async fn connect(
+/// How a silent connection is probed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Keepalive {
+    /// Time between two HTTP/2 pings.
+    pub(crate) interval: Duration,
+    /// Time a ping may stay unanswered.
+    pub(crate) timeout: Duration,
+}
+
+/// A channel to `address`, given as `host:port`, which connects when first used
+/// and again after a failure.
+///
+/// Fails only on a configuration which cannot work, such as an invalid PEM.
+pub(crate) fn channel(
     address: &str,
     transport: &Transport,
-    timing: &Timing,
+    keepalive: Keepalive,
 ) -> Result<Channel, BoxError> {
     let Transport::Tls {
         verification,
@@ -119,8 +132,7 @@ pub(crate) async fn connect(
         identity,
     } = transport
     else {
-        let endpoint = endpoint(format!("http://{address}"), timing)?;
-        return Ok(endpoint.connect().await?);
+        return Ok(endpoint(format!("http://{address}"), keepalive)?.connect_lazy());
     };
 
     let mut tls = match verification {
@@ -130,7 +142,7 @@ pub(crate) async fn connect(
         }
         Verification::Disabled => {
             let (name, identity) = (server_name.as_deref(), identity.as_ref());
-            return connect_unverified(address, name, identity, timing).await;
+            return unverified_channel(address, name, identity, keepalive);
         }
     };
     if let Some(name) = server_name {
@@ -139,24 +151,28 @@ pub(crate) async fn connect(
     if let Some(identity) = identity {
         tls = tls.identity(Identity::from_pem(&identity.certificate, &identity.key));
     }
-    let endpoint = endpoint(format!("https://{address}"), timing)?.tls_config(tls)?;
-    Ok(endpoint.connect().await?)
+    let endpoint = endpoint(format!("https://{address}"), keepalive)?.tls_config(tls)?;
+    Ok(endpoint.connect_lazy())
 }
 
-fn endpoint(url: String, timing: &Timing) -> Result<Endpoint, tonic::transport::Error> {
+fn endpoint(url: String, keepalive: Keepalive) -> Result<Endpoint, tonic::transport::Error> {
     Ok(Endpoint::from_shared(url)?
         .connect_timeout(defaults::CONNECT_TIMEOUT)
-        .http2_keep_alive_interval(timing.keepalive_interval)
-        .keep_alive_timeout(timing.keepalive_timeout))
+        .http2_keep_alive_interval(keepalive.interval)
+        .keep_alive_timeout(keepalive.timeout)
+        // Probes a quiet link without HTTP/2 pings, which servers may refuse.
+        .tcp_keepalive(Some(defaults::TCP_KEEPALIVE_IDLE))
+        .tcp_keepalive_interval(Some(defaults::TCP_KEEPALIVE_INTERVAL))
+        .tcp_keepalive_retries(Some(defaults::TCP_KEEPALIVE_RETRIES)))
 }
 
 /// TLS without certificate verification, which tonic does not offer: the
 /// handshake is done here and tonic sees an already established stream.
-async fn connect_unverified(
+fn unverified_channel(
     address: &str,
     server_name: Option<&str>,
     identity: Option<&ClientIdentity>,
-    timing: &Timing,
+    keepalive: Keepalive,
 ) -> Result<Channel, BoxError> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
@@ -174,7 +190,7 @@ async fn connect_unverified(
 
     // `http` keeps tonic from adding its own TLS, `origin` restores the scheme
     // announced to the target.
-    let endpoint = endpoint(format!("http://{address}"), timing)?
+    let endpoint = endpoint(format!("http://{address}"), keepalive)?
         .origin(format!("https://{address}").parse()?);
     let host = match server_name {
         Some(name) => name,
@@ -185,18 +201,23 @@ async fn connect_unverified(
 
     let connector = TlsConnector::from(Arc::new(config));
     let address = address.to_owned();
-    let channel = endpoint
-        .connect_with_connector(service_fn(move |_: Uri| {
+    Ok(
+        endpoint.connect_with_connector_lazy(service_fn(move |_: Uri| {
             let (connector, address, name) = (connector.clone(), address.clone(), name.clone());
             async move {
                 let tcp = TcpStream::connect(address).await?;
                 tcp.set_nodelay(true)?;
+                // tonic only configures the sockets it opens itself.
+                let probes = TcpKeepalive::new()
+                    .with_time(defaults::TCP_KEEPALIVE_IDLE)
+                    .with_interval(defaults::TCP_KEEPALIVE_INTERVAL)
+                    .with_retries(defaults::TCP_KEEPALIVE_RETRIES);
+                SockRef::from(&tcp).set_tcp_keepalive(&probes)?;
                 let tls = connector.connect(name, tcp).await?;
                 Ok::<_, std::io::Error>(TokioIo::new(tls))
             }
-        }))
-        .await?;
-    Ok(channel)
+        })),
+    )
 }
 
 /// Accepts any certificate. Handshake signatures are still checked, so the peer

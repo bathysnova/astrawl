@@ -2,164 +2,223 @@
 
 mod support;
 
-use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use astrawl::collect::{Request, Timing, keep_collecting};
+use astrawl::collect::{OnRetry, TargetNotification, Timing, collect_target};
+use astrawl::config::{Mode, ResolvedTarget, SubscriptionMode};
 use astrawl::connect::{Credentials, Transport, Verification};
-use astrawl::path;
-use astrawl::proto::gnmi::{Encoding, Path};
+use astrawl::proto::gnmi::typed_value;
+use support::client::{FAST_SAMPLE, subscription_list, target};
 use support::proxy::Proxy;
 use support::{FakeTarget, USERNAME};
 use tokio::sync::mpsc;
 
-/// Long enough to never trigger during a test.
-const NEVER: Duration = Duration::from_secs(60);
+struct Retry {
+    subscription_list: String,
+    error: String,
+    delay: Duration,
+}
 
-/// Collects the output of a collector running in another task.
-#[derive(Clone, Default)]
-struct Output(Arc<Mutex<Vec<u8>>>);
+struct Collector {
+    notifications: mpsc::Receiver<TargetNotification>,
+    retries: mpsc::UnboundedReceiver<Retry>,
+}
 
-impl io::Write for Output {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+/// Short delays, and no stall detection before a minute.
+fn timing() -> Timing {
+    Timing {
+        stall_min_interval: Duration::from_secs(60),
+        retry_min: Duration::from_millis(10),
+        ..Default::default()
     }
 }
 
-impl Output {
-    /// How many subscriptions delivered their first sample.
-    fn first_samples(&self) -> usize {
-        String::from_utf8_lossy(&self.0.lock().unwrap())
-            .matches("\"value\":0}")
-            .count()
+/// Makes silence be noticed after 300 ms.
+fn impatient() -> Timing {
+    Timing {
+        stall_min_interval: Duration::from_millis(100),
+        ..timing()
     }
+}
 
-    /// Waits for a number of subscriptions, failing instead of hanging.
-    async fn wait_for_subscriptions(&self, count: usize) {
+fn start(target: ResolvedTarget, timing: Timing) -> Collector {
+    let (sender, notifications) = mpsc::channel(1024);
+    let (retried, retries) = mpsc::unbounded_channel();
+    let on_retry: OnRetry = Arc::new(move |subscription_list, error, delay| {
+        let _ = retried.send(Retry {
+            subscription_list: subscription_list.to_owned(),
+            error: error.to_string(),
+            delay,
+        });
+    });
+    tokio::spawn(async move {
+        collect_target(Arc::new(target), timing, sender, on_retry)
+            .await
+            .map_err(|e| e.to_string())
+    });
+    Collector {
+        notifications,
+        retries,
+    }
+}
+
+impl Collector {
+    /// Waits for the first sample of a subscription list, the fake target numbering
+    /// them from 0, failing instead of hanging.
+    async fn wait_for_subscription(&mut self) {
         tokio::time::timeout(Duration::from_secs(10), async {
-            while self.first_samples() < count {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            loop {
+                let item = self
+                    .notifications
+                    .recv()
+                    .await
+                    .expect("the collector stopped");
+                let value = item.notification.update[0].val.as_ref();
+                if value.and_then(|v| v.value.as_ref()) == Some(&typed_value::Value::UintVal(0)) {
+                    return;
+                }
             }
         })
         .await
         .expect("no new subscription in time");
     }
-}
 
-fn request(address: String) -> Request {
-    Request {
-        address,
-        transport: Transport::Plaintext,
-        credentials: None,
-        paths: vec![Path {
-            elem: path::parse("/system").unwrap(),
-            ..Default::default()
-        }],
-        encoding: Encoding::Proto,
-        sample_interval: Duration::from_millis(20),
-        once: false,
-        timing: Timing {
-            keepalive_interval: NEVER,
-            keepalive_timeout: NEVER,
-            stall_timeout: NEVER,
-            retry_min: Duration::from_millis(10),
-            retry_max: Duration::from_millis(500),
-        },
+    async fn next_retry(&mut self) -> Retry {
+        tokio::time::timeout(Duration::from_secs(10), self.retries.recv())
+            .await
+            .expect("no retry in time")
+            .expect("the collector stopped")
     }
-}
 
-/// Runs a collector in the background, reporting every retry.
-fn start(request: Request) -> (Output, mpsc::UnboundedReceiver<(String, Duration)>) {
-    let output = Output::default();
-    let (retries, received) = mpsc::unbounded_channel();
-    let mut out = output.clone();
-    tokio::spawn(async move {
-        keep_collecting(&request, &mut out, |error, delay| {
-            let _ = retries.send((error.to_string(), delay));
-        })
-        .await
-        .map_err(|e| e.to_string())
-    });
-    (output, received)
-}
-
-async fn next_retry(
-    retries: &mut mpsc::UnboundedReceiver<(String, Duration)>,
-) -> (String, Duration) {
-    tokio::time::timeout(Duration::from_secs(10), retries.recv())
-        .await
-        .expect("no retry in time")
-        .expect("the collector stopped")
+    /// Fails if anything is retried within the time.
+    async fn expect_no_retry(&mut self, time: Duration) {
+        if let Ok(Some(retry)) = tokio::time::timeout(time, self.retries.recv()).await {
+            panic!("unexpected retry: {}", retry.error);
+        }
+    }
 }
 
 #[tokio::test]
 async fn resubscribes_after_a_disconnect() {
-    let target = FakeTarget::start().await;
-    let (output, mut retries) = start(request(target.address()));
-    output.wait_for_subscriptions(1).await;
+    let fake = FakeTarget::start().await;
+    let mut collector = start(target(fake.address(), FAST_SAMPLE), timing());
+    collector.wait_for_subscription().await;
 
-    target.disconnect();
+    fake.disconnect();
 
-    let (error, _) = next_retry(&mut retries).await;
-    assert!(error.contains("disconnected by the fake target"), "{error}");
-    output.wait_for_subscriptions(2).await;
+    let retry = collector.next_retry().await;
+    assert!(
+        retry.error.contains("disconnected by the fake target"),
+        "{}",
+        retry.error
+    );
+    collector.wait_for_subscription().await;
 }
 
 #[tokio::test]
 async fn a_silent_link_is_detected_by_keepalive() {
-    let target = FakeTarget::start().await;
-    let proxy = Proxy::start(target.address()).await;
-    let mut request = request(proxy.address());
-    request.timing.keepalive_interval = Duration::from_millis(100);
-    request.timing.keepalive_timeout = Duration::from_millis(200);
-    let (output, mut retries) = start(request);
-    output.wait_for_subscriptions(1).await;
+    let fake = FakeTarget::start().await;
+    let proxy = Proxy::start(fake.address()).await;
+    let timing = Timing {
+        keepalive_interval: Some(Duration::from_millis(100)),
+        keepalive_timeout: Duration::from_millis(200),
+        ..timing()
+    };
+    let mut collector = start(target(proxy.address(), FAST_SAMPLE), timing);
+    collector.wait_for_subscription().await;
 
     proxy.freeze();
 
-    next_retry(&mut retries).await;
-    output.wait_for_subscriptions(2).await;
+    collector.next_retry().await;
+    collector.wait_for_subscription().await;
 }
 
 #[tokio::test]
 async fn a_target_which_stops_sending_is_detected() {
-    let target = FakeTarget::start().await;
-    let mut request = request(target.address());
-    request.timing.stall_timeout = Duration::from_millis(300);
-    let (output, mut retries) = start(request);
-    output.wait_for_subscriptions(1).await;
+    let fake = FakeTarget::start().await;
+    let mut collector = start(target(fake.address(), FAST_SAMPLE), impatient());
+    collector.wait_for_subscription().await;
 
     // Pings are still answered: only the lack of data gives it away.
-    target.set_muted(true);
+    fake.set_muted(true);
 
-    let (error, _) = next_retry(&mut retries).await;
-    assert!(error.contains("nothing received"), "{error}");
-    target.set_muted(false);
-    output.wait_for_subscriptions(2).await;
+    let retry = collector.next_retry().await;
+    assert!(retry.error.contains("nothing received"), "{}", retry.error);
+    fake.set_muted(false);
+    collector.wait_for_subscription().await;
+}
+
+#[tokio::test]
+async fn a_quiet_on_change_subscription_is_not_stalled() {
+    let fake = FakeTarget::start().await;
+    let mode = Mode::Stream(SubscriptionMode::OnChange {
+        heartbeat_interval: None,
+    });
+    let mut collector = start(target(fake.address(), mode), impatient());
+    collector.wait_for_subscription().await;
+
+    collector.expect_no_retry(Duration::from_millis(800)).await;
+}
+
+#[tokio::test]
+async fn an_ignored_heartbeat_does_not_stall() {
+    let fake = FakeTarget::start().await;
+    let mode = Mode::Stream(SubscriptionMode::OnChange {
+        heartbeat_interval: Some(Duration::from_millis(50)),
+    });
+    let mut collector = start(target(fake.address(), mode), impatient());
+    collector.wait_for_subscription().await;
+
+    // As a target which does not honour the heartbeat would.
+    fake.set_muted(true);
+
+    collector.expect_no_retry(Duration::from_millis(800)).await;
+}
+
+#[tokio::test]
+async fn a_refused_subscription_does_not_stop_the_others() {
+    let fake = FakeTarget::start().await;
+    let mut target = target(fake.address(), FAST_SAMPLE);
+    target
+        .subscription_lists
+        .push(subscription_list("refused", "/forbidden", FAST_SAMPLE));
+    let mut collector = start(target, timing());
+
+    let retry = collector.next_retry().await;
+
+    assert_eq!(retry.subscription_list, "refused");
+    // Retrying will not help: the longest delay is used at once.
+    assert!(
+        retry.delay >= Duration::from_millis(250),
+        "{:?}",
+        retry.delay
+    );
+    collector.wait_for_subscription().await;
+    let item = collector.notifications.recv().await.expect("a sample");
+    assert_eq!(item.subscription_list, "system");
 }
 
 #[tokio::test]
 async fn a_wrong_password_waits_the_longest_delay() {
-    let target = FakeTarget::start_secure().await;
-    let mut request = request(target.address());
-    request.transport = Transport::Tls {
+    let fake = FakeTarget::start_secure().await;
+    let mut target = target(fake.address(), FAST_SAMPLE);
+    target.transport = Transport::Tls {
         verification: Verification::Disabled,
         server_name: None,
         identity: None,
     };
-    request.credentials = Some(Credentials {
+    target.credentials = Some(Credentials {
         username: USERNAME.to_owned(),
         password: "wrong".to_owned(),
     });
-    let (_, mut retries) = start(request);
+    let mut collector = start(target, timing());
 
-    let (_, delay) = next_retry(&mut retries).await;
+    let retry = collector.next_retry().await;
 
-    assert!(delay >= Duration::from_millis(250), "{delay:?}");
+    assert!(
+        retry.delay >= Duration::from_millis(250),
+        "{:?}",
+        retry.delay
+    );
 }

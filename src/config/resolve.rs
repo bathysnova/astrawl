@@ -6,7 +6,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use super::{Config, Mode, Name, Secret, Settings, Target};
+use super::{Config, Mode, Name, Secret, Settings, SubscriptionMode, Target};
 use crate::connect::{Credentials, Transport};
 use crate::defaults;
 use crate::path;
@@ -15,6 +15,8 @@ use crate::proto::gnmi::{Encoding, Path};
 /// A target with everything it inherits, ready to be collected.
 #[derive(Debug, Clone)]
 pub struct ResolvedTarget {
+    /// Name in the configuration.
+    pub name: Name,
     /// `host:port`.
     pub address: String,
     /// Verified TLS unless configured otherwise.
@@ -26,19 +28,19 @@ pub struct ResolvedTarget {
     /// Longest delay before reconnecting.
     pub retry_max: Duration,
     /// Never empty, sorted by name.
-    pub subscriptions: Vec<ResolvedSubscription>,
+    pub subscription_lists: Vec<ResolvedSubscriptionList>,
 }
 
-/// A subscription of a given target.
+/// A subscription list of a given target.
 #[derive(Debug, Clone)]
-pub struct ResolvedSubscription {
+pub struct ResolvedSubscriptionList {
     /// Name in the configuration.
     pub name: Name,
-    /// Set when the subscription has a prefix, and then carries the origin.
+    /// Set when the subscription list has a prefix, and then carries the origin.
     pub prefix: Option<Path>,
     /// Paths to subscribe to.
     pub paths: Vec<Path>,
-    /// When the target sends data.
+    /// How the data is served.
     pub mode: Mode,
     /// Only send changes, without the initial state.
     pub updates_only: bool,
@@ -72,12 +74,12 @@ pub enum ResolveError {
     /// Credentials would be readable on the network.
     CredentialsInPlaintext,
     /// The target collects nothing.
-    NoSubscription,
-    /// A subscription whose data has nowhere to go.
+    NoSubscriptionList,
+    /// A subscription list whose data has nowhere to go.
     NoOutput(Name),
-    /// A subscription which cannot be sent to a target.
-    InvalidSubscription {
-        /// The faulty subscription.
+    /// A subscription list which cannot be sent to a target.
+    InvalidSubscriptionList {
+        /// The faulty subscription list.
         name: Name,
         /// What is wrong with it.
         reason: String,
@@ -106,10 +108,10 @@ impl fmt::Display for ResolveError {
             Self::CredentialsInPlaintext => {
                 f.write_str("credentials are not sent over a plaintext connection")
             }
-            Self::NoSubscription => f.write_str("no subscription"),
-            Self::NoOutput(name) => write!(f, "no output for subscription {name}"),
-            Self::InvalidSubscription { name, reason } => {
-                write!(f, "subscription {name}: {reason}")
+            Self::NoSubscriptionList => f.write_str("no subscription list"),
+            Self::NoOutput(name) => write!(f, "no output for subscription list {name}"),
+            Self::InvalidSubscriptionList { name, reason } => {
+                write!(f, "subscription list {name}: {reason}")
             }
         }
     }
@@ -205,16 +207,17 @@ impl Config {
         }
 
         let outputs = layers.union(|s| &s.outputs);
-        let subscriptions = layers
-            .union(|s| &s.subscriptions)
+        let subscription_lists = layers
+            .union(|s| &s.subscription_lists)
             .into_iter()
-            .map(|name| self.resolve_subscription(name, &outputs))
+            .map(|name| self.resolve_subscription_list(name, &outputs))
             .collect::<Result<Vec<_>, _>>()?;
-        if subscriptions.is_empty() {
-            return Err(ResolveError::NoSubscription);
+        if subscription_lists.is_empty() {
+            return Err(ResolveError::NoSubscriptionList);
         }
 
         Ok(ResolvedTarget {
+            name: target_name.to_owned(),
             address: join(&target.address, port.unwrap_or(defaults::PORT))?,
             transport,
             credentials,
@@ -224,31 +227,34 @@ impl Config {
             retry_max: layers
                 .value("retry_max", |s| &s.retry_max)?
                 .unwrap_or(defaults::RETRY_MAX),
-            subscriptions,
+            subscription_lists,
         })
     }
 
-    fn resolve_subscription(
+    fn resolve_subscription_list(
         &self,
         name: Name,
         target_outputs: &BTreeSet<Name>,
-    ) -> Result<ResolvedSubscription, ResolveError> {
-        let subscription = find(&self.subscriptions, "subscription", &name)?;
-        let invalid = |reason: String| ResolveError::InvalidSubscription {
+    ) -> Result<ResolvedSubscriptionList, ResolveError> {
+        let subscription_list = find(&self.subscription_lists, "subscription list", &name)?;
+        let invalid = |reason: String| ResolveError::InvalidSubscriptionList {
             name: name.clone(),
             reason,
         };
 
-        if subscription.paths.is_empty() {
+        if subscription_list.paths.is_empty() {
             return Err(invalid("no path".to_owned()));
         }
-        if matches!(subscription.mode, Mode::Sample { interval, .. } if interval.is_zero()) {
+        if matches!(
+            subscription_list.mode,
+            Mode::Stream(SubscriptionMode::Sample { sample_interval, .. }) if sample_interval.is_zero()
+        ) {
             return Err(invalid("the sample interval is zero".to_owned()));
         }
 
         // The origin goes on the prefix when there is one, else on each path.
-        let origin = subscription.origin.clone().unwrap_or_default();
-        let (prefix_origin, path_origin) = match subscription.prefix {
+        let origin = subscription_list.origin.clone().unwrap_or_default();
+        let (prefix_origin, path_origin) = match subscription_list.prefix {
             Some(_) => (origin, String::new()),
             None => (String::new(), origin),
         };
@@ -260,21 +266,21 @@ impl Config {
                 ..Default::default()
             })
         };
-        let prefix = subscription
+        let prefix = subscription_list
             .prefix
             .as_ref()
             .map(|text| parse(text, &prefix_origin))
             .transpose()?;
-        let paths = subscription
+        let paths = subscription_list
             .paths
             .iter()
             .map(|text| parse(text, &path_origin))
             .collect::<Result<_, _>>()?;
 
-        let outputs = if subscription.outputs.is_empty() {
+        let outputs = if subscription_list.outputs.is_empty() {
             target_outputs.clone()
         } else {
-            subscription.outputs.clone()
+            subscription_list.outputs.clone()
         };
         if outputs.is_empty() {
             return Err(ResolveError::NoOutput(name));
@@ -283,12 +289,12 @@ impl Config {
             find(&self.outputs, "output", output)?;
         }
 
-        Ok(ResolvedSubscription {
+        Ok(ResolvedSubscriptionList {
             name,
             prefix,
             paths,
-            mode: subscription.mode,
-            updates_only: subscription.updates_only,
+            mode: subscription_list.mode,
+            updates_only: subscription_list.updates_only,
             outputs,
         })
     }

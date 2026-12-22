@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use astrawl::config::{
-    Config, Mode, Name, Output, ResolveError, Secret, Settings, Subscription, Target,
+    Config, Mode, Name, Output, ResolveError, Secret, Settings, SubscriptionList, SubscriptionMode,
+    Target,
 };
 use astrawl::connect::Transport;
 use astrawl::path;
@@ -14,16 +15,16 @@ fn names(list: &[&str]) -> BTreeSet<Name> {
     list.iter().map(|&s| s.to_owned()).collect()
 }
 
-fn subscription(outputs: &[&str]) -> Subscription {
-    Subscription {
+fn subscription_list(outputs: &[&str]) -> SubscriptionList {
+    SubscriptionList {
         paths: vec!["/interfaces".to_owned()],
         origin: None,
         prefix: None,
-        mode: Mode::Sample {
-            interval: Duration::from_secs(10),
+        mode: Mode::Stream(SubscriptionMode::Sample {
+            sample_interval: Duration::from_secs(10),
             suppress_redundant: false,
-            heartbeat: None,
-        },
+            heartbeat_interval: None,
+        }),
         updates_only: false,
         outputs: names(outputs),
     }
@@ -38,7 +39,7 @@ fn config() -> Config {
         ..Default::default()
     };
     let collect = Settings {
-        subscriptions: names(&["interfaces", "events"]),
+        subscription_lists: names(&["interfaces", "events"]),
         outputs: names(&["metrics"]),
         ..Default::default()
     };
@@ -54,9 +55,9 @@ fn config() -> Config {
         ]
         .into(),
         targets: [("leaf".to_owned(), target)].into(),
-        subscriptions: [
-            ("interfaces".to_owned(), subscription(&[])),
-            ("events".to_owned(), subscription(&["logs"])),
+        subscription_lists: [
+            ("interfaces".to_owned(), subscription_list(&[])),
+            ("events".to_owned(), subscription_list(&["logs"])),
         ]
         .into(),
         outputs: [
@@ -82,20 +83,24 @@ fn settings_come_from_every_template() {
     assert_eq!(resolved.address, "leaf1:57400");
     assert_eq!(resolved.credentials.unwrap().username, "admin");
     assert_eq!(resolved.encoding, Encoding::Proto);
-    assert_eq!(resolved.subscriptions.len(), 2);
+    assert_eq!(resolved.subscription_lists.len(), 2);
 }
 
 #[test]
 fn lists_add_up_without_duplicates() {
     let mut config = config();
     config
-        .subscriptions
-        .insert("bgp".to_owned(), subscription(&[]));
-    target(&mut config).settings.subscriptions = names(&["bgp", "interfaces"]);
+        .subscription_lists
+        .insert("bgp".to_owned(), subscription_list(&[]));
+    target(&mut config).settings.subscription_lists = names(&["bgp", "interfaces"]);
 
     let resolved = config.resolve("leaf").unwrap();
 
-    let collected: Vec<_> = resolved.subscriptions.iter().map(|s| &s.name).collect();
+    let collected: Vec<_> = resolved
+        .subscription_lists
+        .iter()
+        .map(|s| &s.name)
+        .collect();
     assert_eq!(collected, ["bgp", "events", "interfaces"]);
 }
 
@@ -104,8 +109,8 @@ fn subscription_outputs_replace_those_of_the_target() {
     let resolved = config().resolve("leaf").unwrap();
 
     // Sorted by name: `events`, then `interfaces`.
-    assert_eq!(resolved.subscriptions[0].outputs, names(&["logs"]));
-    assert_eq!(resolved.subscriptions[1].outputs, names(&["metrics"]));
+    assert_eq!(resolved.subscription_lists[0].outputs, names(&["logs"]));
+    assert_eq!(resolved.subscription_lists[1].outputs, names(&["metrics"]));
 }
 
 #[test]
@@ -159,10 +164,10 @@ fn references_must_exist() {
     );
 
     let mut broken = config();
-    broken.subscriptions.remove("events");
+    broken.subscription_lists.remove("events");
     assert_eq!(
         broken.resolve("leaf").unwrap_err(),
-        missing("subscription", "events")
+        missing("subscription list", "events")
     );
 
     let mut broken = config();
@@ -187,11 +192,11 @@ fn every_subscription_needs_an_output() {
 #[test]
 fn a_target_must_collect_something() {
     let mut config = config();
-    template(&mut config, "collect").subscriptions.clear();
+    template(&mut config, "collect").subscription_lists.clear();
 
     assert_eq!(
         config.resolve("leaf").unwrap_err(),
-        ResolveError::NoSubscription
+        ResolveError::NoSubscriptionList
     );
 }
 
@@ -215,32 +220,32 @@ fn credentials_are_complete_and_never_in_plaintext() {
 #[test]
 fn the_origin_goes_on_the_prefix_when_there_is_one() {
     let mut config = config();
-    let interfaces = config.subscriptions.get_mut("interfaces").unwrap();
+    let interfaces = config.subscription_lists.get_mut("interfaces").unwrap();
     interfaces.origin = Some("openconfig".to_owned());
 
     let resolved = config.resolve("leaf").unwrap();
-    assert_eq!(resolved.subscriptions[1].paths[0].origin, "openconfig");
+    assert_eq!(resolved.subscription_lists[1].paths[0].origin, "openconfig");
 
-    let interfaces = config.subscriptions.get_mut("interfaces").unwrap();
+    let interfaces = config.subscription_lists.get_mut("interfaces").unwrap();
     interfaces.prefix = Some("/network".to_owned());
 
     let resolved = config.resolve("leaf").unwrap();
-    let subscription = &resolved.subscriptions[1];
-    let prefix = subscription.prefix.as_ref().unwrap();
+    let subscription_list = &resolved.subscription_lists[1];
+    let prefix = subscription_list.prefix.as_ref().unwrap();
     assert_eq!(prefix.origin, "openconfig");
     assert_eq!(path::format(&prefix.elem), "/network");
-    assert_eq!(subscription.paths[0].origin, "");
+    assert_eq!(subscription_list.paths[0].origin, "");
 }
 
 #[test]
 fn invalid_subscriptions_are_reported() {
     let mut config = config();
-    config.subscriptions.get_mut("events").unwrap().paths = vec!["/a[".to_owned()];
+    config.subscription_lists.get_mut("events").unwrap().paths = vec!["/a[".to_owned()];
 
     let error = config.resolve("leaf").unwrap_err();
 
     assert!(
-        matches!(&error, ResolveError::InvalidSubscription { name, .. } if name == "events"),
+        matches!(&error, ResolveError::InvalidSubscriptionList { name, .. } if name == "events"),
         "{error}"
     );
 }

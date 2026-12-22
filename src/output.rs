@@ -6,20 +6,23 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 
+use crate::collect::TargetNotification;
 use crate::path;
-use crate::proto::gnmi::{Notification, Path, typed_value::Value as Typed};
+use crate::proto::gnmi::{Path, typed_value::Value as Typed};
 
 /// Writes one JSON object per line for each update and deletion of a
 /// notification, then flushes.
 ///
-/// Every line holds the device `timestamp` in nanoseconds and the full `path`,
-/// plus `target` and `origin` when the device sets them. Updates carry `value`,
-/// deletions carry `"deleted": true`.
-pub fn write_json(out: &mut impl io::Write, notification: &Notification) -> io::Result<()> {
+/// Every line holds the configured target as `source`, the `subscription_list`, the
+/// device `timestamp` in nanoseconds and the full `path`, plus `target` and
+/// `origin` when the device sets them. Updates carry `value`, deletions carry
+/// `"deleted": true`.
+pub fn write_json(out: &mut impl io::Write, item: &TargetNotification) -> io::Result<()> {
+    let notification = &item.notification;
     let prefix = notification.prefix.as_ref();
 
     for deleted in &notification.delete {
-        let mut line = header(notification.timestamp, prefix, deleted);
+        let mut line = header(item, prefix, deleted);
         line.insert("deleted".to_owned(), Value::Bool(true));
         writeln!(out, "{}", Value::Object(line))?;
     }
@@ -27,7 +30,7 @@ pub fn write_json(out: &mut impl io::Write, notification: &Notification) -> io::
         let Some(updated) = &update.path else {
             continue;
         };
-        let mut line = header(notification.timestamp, prefix, updated);
+        let mut line = header(item, prefix, updated);
         let value = update.val.as_ref().and_then(|v| v.value.as_ref());
         line.insert("value".to_owned(), value.map_or(Value::Null, to_json));
         writeln!(out, "{}", Value::Object(line))?;
@@ -36,9 +39,14 @@ pub fn write_json(out: &mut impl io::Write, notification: &Notification) -> io::
 }
 
 /// The fields common to updates and deletions.
-fn header(timestamp: i64, prefix: Option<&Path>, path: &Path) -> Map<String, Value> {
+fn header(item: &TargetNotification, prefix: Option<&Path>, path: &Path) -> Map<String, Value> {
     let mut line = Map::new();
-    line.insert("timestamp".to_owned(), timestamp.into());
+    line.insert("source".to_owned(), item.target.as_str().into());
+    line.insert(
+        "subscription_list".to_owned(),
+        item.subscription_list.as_str().into(),
+    );
+    line.insert("timestamp".to_owned(), item.notification.timestamp.into());
 
     if let Some(target) = prefix.map(|p| &p.target).filter(|t| !t.is_empty()) {
         line.insert("target".to_owned(), target.as_str().into());

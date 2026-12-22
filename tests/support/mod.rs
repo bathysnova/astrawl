@@ -3,16 +3,19 @@
 // Each test crate includes this module and uses only part of it.
 #![allow(dead_code)]
 
+pub mod client;
 pub mod proxy;
 
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use astrawl::proto::gnmi::g_nmi_server::{GNmi, GNmiServer};
 use astrawl::proto::gnmi::{
     CapabilityRequest, CapabilityResponse, Encoding, GetRequest, GetResponse, Notification,
-    SetRequest, SetResponse, SubscribeRequest, SubscribeResponse, SubscriptionList, TypedValue,
-    Update, subscribe_request, subscribe_response, subscription_list, typed_value,
+    SetRequest, SetResponse, SubscribeRequest, SubscribeResponse, SubscriptionList,
+    SubscriptionMode, TypedValue, Update, subscribe_request, subscribe_response, subscription_list,
+    typed_value,
 };
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use tokio::net::TcpListener;
@@ -37,6 +40,8 @@ pub struct FakeTarget {
     addr: SocketAddr,
     cut: watch::Sender<()>,
     muted: watch::Sender<bool>,
+    changes: watch::Sender<()>,
+    requests: Requests,
     server: JoinHandle<()>,
     ca_certificate: Option<String>,
     /// Certificate and key signed by the authority of a secure target.
@@ -99,9 +104,13 @@ impl FakeTarget {
         let addr = listener.local_addr().expect("fake target address");
         let (cut, _) = watch::channel(());
         let (muted, _) = watch::channel(false);
+        let (changes, _) = watch::channel(());
+        let requests = Requests::default();
         let service = GNmiServer::new(Service {
             cut: cut.clone(),
             muted: muted.clone(),
+            changes: changes.clone(),
+            requests: requests.clone(),
             require_credentials,
         });
         let server = tokio::spawn(async move {
@@ -115,6 +124,8 @@ impl FakeTarget {
             addr,
             cut,
             muted,
+            changes,
+            requests,
             server,
             ca_certificate,
             client_identity,
@@ -135,6 +146,16 @@ impl FakeTarget {
     /// The `host:port` a client connects to.
     pub fn address(&self) -> String {
         self.addr.to_string()
+    }
+
+    /// The subscription lists received so far.
+    pub fn requests(&self) -> Vec<SubscriptionList> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    /// Makes every `ON_CHANGE` subscription send its next sample.
+    pub fn change(&self) {
+        self.changes.send_replace(());
     }
 
     /// Stops sending samples, while keeping connections and streams open.
@@ -159,8 +180,12 @@ impl Drop for FakeTarget {
 struct Service {
     cut: watch::Sender<()>,
     muted: watch::Sender<bool>,
+    changes: watch::Sender<()>,
+    requests: Requests,
     require_credentials: bool,
 }
+
+type Requests = Arc<Mutex<Vec<SubscriptionList>>>;
 
 type Responses = mpsc::Sender<Result<SubscribeResponse, Status>>;
 
@@ -212,11 +237,21 @@ impl GNmi for Service {
         if list.encoding() != Encoding::Proto {
             return Err(Status::unimplemented("only PROTO encoding is supported"));
         }
+        // Lets tests have one subscription refused.
+        let forbidden = |s: &astrawl::proto::gnmi::Subscription| {
+            let elems = s.path.iter().flat_map(|p| &p.elem);
+            elems.into_iter().any(|e| e.name == "forbidden")
+        };
+        if list.subscription.iter().any(forbidden) {
+            return Err(Status::invalid_argument("forbidden path"));
+        }
         if list.mode() == subscription_list::Mode::Poll {
             return Err(Status::unimplemented("POLL mode is not supported"));
         }
 
+        self.requests.lock().unwrap().push(list.clone());
         let muted = self.muted.subscribe();
+        let changes = self.changes.subscribe();
         let (responses, stream) = mpsc::channel(16);
         tokio::spawn(async move {
             tokio::select! {
@@ -224,39 +259,64 @@ impl GNmi for Service {
                     let status = Status::unavailable("disconnected by the fake target");
                     let _ = responses.send(Err(status)).await;
                 }
-                () = publish(&list, &responses, muted) => {}
+                () = publish(&list, &responses, muted, changes) => {}
             }
         });
         Ok(Response::new(ReceiverStream::new(stream)))
     }
 }
 
-/// Sends a first sample and the sync marker, then keeps sampling in STREAM mode
-/// until the client goes away.
-async fn publish(list: &SubscriptionList, responses: &Responses, mut muted: watch::Receiver<bool>) {
+/// Sends a first sample, unless only updates are wanted, and the sync marker.
+/// In STREAM mode, then keeps sending until the client goes away: periodically,
+/// or for `ON_CHANGE` on [`FakeTarget::change`] and at each heartbeat.
+async fn publish(
+    list: &SubscriptionList,
+    responses: &Responses,
+    mut muted: watch::Receiver<bool>,
+    mut changes: watch::Receiver<()>,
+) {
     // An error means the target is gone, which `cut` handles.
     let _ = muted.wait_for(|muted| !muted).await.map(drop);
 
-    let interval = list
+    let on_change = list
         .subscription
         .iter()
-        .map(|s| Duration::from_nanos(s.sample_interval))
-        .filter(|d| !d.is_zero())
-        .min()
-        .unwrap_or(DEFAULT_SAMPLE_INTERVAL);
+        .all(|s| s.mode() == SubscriptionMode::OnChange);
+    let shortest = |nanos: fn(&astrawl::proto::gnmi::Subscription) -> u64| {
+        list.subscription
+            .iter()
+            .map(|s| Duration::from_nanos(nanos(s)))
+            .filter(|d| !d.is_zero())
+            .min()
+    };
+    let interval = shortest(|s| s.sample_interval).unwrap_or(DEFAULT_SAMPLE_INTERVAL);
+    let heartbeat = shortest(|s| s.heartbeat_interval);
     let sync = SubscribeResponse {
         response: Some(subscribe_response::Response::SyncResponse(true)),
         ..Default::default()
     };
 
-    if responses.send(Ok(sample(list, 0))).await.is_err()
-        || responses.send(Ok(sync)).await.is_err()
-        || list.mode() == subscription_list::Mode::Once
-    {
+    if !list.updates_only && responses.send(Ok(sample(list, 0))).await.is_err() {
+        return;
+    }
+    if responses.send(Ok(sync)).await.is_err() || list.mode() == subscription_list::Mode::Once {
         return;
     }
     for number in 1.. {
-        tokio::time::sleep(interval).await;
+        if on_change {
+            let beat = async {
+                match heartbeat {
+                    Some(heartbeat) => tokio::time::sleep(heartbeat).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = changes.changed() => {}
+                () = beat => {}
+            }
+        } else {
+            tokio::time::sleep(interval).await;
+        }
         let _ = muted.wait_for(|muted| !muted).await.map(drop);
         if responses.send(Ok(sample(list, number))).await.is_err() {
             return;

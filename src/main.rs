@@ -1,13 +1,19 @@
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
-use astrawl::collect::{Request, Timing, collect, keep_collecting};
+use astrawl::collect::{OnRetry, Timing, attempt_target, collect_target};
+use astrawl::config::{Mode, ResolvedSubscriptionList, ResolvedTarget, SubscriptionMode};
 use astrawl::connect::{ClientIdentity, Credentials, Transport, Verification};
 use astrawl::defaults;
+use astrawl::output;
 use astrawl::path;
 use astrawl::proto::gnmi::{Encoding, Path};
 use clap::{Parser, ValueEnum};
+use tokio::sync::mpsc;
 
 /// Environment variable holding the password, which must not show in the
 /// process list as an argument would.
@@ -33,13 +39,33 @@ struct Args {
     #[arg(long, value_enum)]
     encoding: Option<EncodingArg>,
 
-    /// Seconds between two samples
-    #[arg(long, default_value_t = defaults::SAMPLE_INTERVAL.as_secs())]
-    sample_interval: u64,
-
-    /// Stop after receiving the current state
+    /// Seconds between two samples [default: 10]
     #[arg(long)]
-    once: bool,
+    sample_interval: Option<u64>,
+
+    /// Mode of the subscription list
+    #[arg(long, value_enum, default_value_t = ModeArg::Stream)]
+    mode: ModeArg,
+
+    /// When a stream subscription sends data [default: sample]
+    #[arg(long, value_enum)]
+    subscription_mode: Option<SubscriptionModeArg>,
+
+    /// Skip samples of values which did not change
+    #[arg(long)]
+    suppress_redundant: bool,
+
+    /// Seconds after which unchanged values are sent anyway
+    #[arg(long)]
+    heartbeat_interval: Option<u64>,
+
+    /// Only receive changes, without the initial state
+    #[arg(long)]
+    updates_only: bool,
+
+    /// Path the other paths are relative to
+    #[arg(long)]
+    prefix: Option<String>,
 
     /// Certificate authority (PEM) to trust instead of the system ones
     #[arg(long)]
@@ -78,6 +104,19 @@ struct Args {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum ModeArg {
+    Stream,
+    Once,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SubscriptionModeArg {
+    TargetDefined,
+    OnChange,
+    Sample,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum EncodingArg {
     Proto,
     Json,
@@ -95,19 +134,79 @@ impl From<EncodingArg> for Encoding {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let args = Args::parse();
+async fn main() -> ExitCode {
+    match run(Args::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {}", describe(error.as_ref()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // With a prefix, the origin belongs to it.
+    let (prefix_origin, path_origin) = match args.prefix {
+        Some(_) => (args.origin.as_str(), ""),
+        None => ("", args.origin.as_str()),
+    };
+    let parse = |text: &String, origin: &str| {
+        Ok::<_, path::ParseError>(Path {
+            origin: origin.to_owned(),
+            elem: path::parse(text)?,
+            ..Default::default()
+        })
+    };
+    let prefix = args
+        .prefix
+        .as_ref()
+        .map(|p| parse(p, prefix_origin))
+        .transpose()?;
     let paths = args
         .paths
         .iter()
-        .map(|p| {
-            Ok(Path {
-                origin: args.origin.clone(),
-                elem: path::parse(p)?,
-                ..Default::default()
-            })
-        })
-        .collect::<Result<_, path::ParseError>>()?;
+        .map(|p| parse(p, path_origin))
+        .collect::<Result<_, _>>()?;
+    let heartbeat_interval = args.heartbeat_interval.map(Duration::from_secs);
+    let once = matches!(args.mode, ModeArg::Once);
+    let subscription_mode = args
+        .subscription_mode
+        .unwrap_or(SubscriptionModeArg::Sample);
+    let sampled = !once && matches!(subscription_mode, SubscriptionModeArg::Sample);
+    let on_change = !once && matches!(subscription_mode, SubscriptionModeArg::OnChange);
+    // Flags which the mode would silently ignore are mistakes.
+    let ignored = [
+        (
+            "--subscription-mode",
+            once && args.subscription_mode.is_some(),
+        ),
+        (
+            "--sample-interval",
+            !sampled && args.sample_interval.is_some(),
+        ),
+        ("--suppress-redundant", !sampled && args.suppress_redundant),
+        (
+            "--heartbeat-interval",
+            !(on_change || sampled && args.suppress_redundant) && heartbeat_interval.is_some(),
+        ),
+    ];
+    if let Some((flag, _)) = ignored.iter().find(|(_, ignored)| *ignored) {
+        return Err(format!("{flag} does not apply to this mode").into());
+    }
+    let mode = match subscription_mode {
+        _ if once => Mode::Once,
+        SubscriptionModeArg::Sample => Mode::Stream(SubscriptionMode::Sample {
+            sample_interval: args
+                .sample_interval
+                .map_or(defaults::SAMPLE_INTERVAL, Duration::from_secs),
+            suppress_redundant: args.suppress_redundant,
+            heartbeat_interval,
+        }),
+        SubscriptionModeArg::OnChange => {
+            Mode::Stream(SubscriptionMode::OnChange { heartbeat_interval })
+        }
+        SubscriptionModeArg::TargetDefined => Mode::Stream(SubscriptionMode::TargetDefined),
+    };
     let transport = if args.insecure {
         Transport::Plaintext
     } else {
@@ -138,34 +237,55 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 .map_err(|e| format!("{PASSWORD_VARIABLE}: {e}"))
         })
         .transpose()?;
-    let sample_interval = Duration::from_secs(args.sample_interval);
-    let request = Request {
+    let target = Arc::new(ResolvedTarget {
+        name: args.address.clone(),
         address: args.address,
         transport,
         credentials,
-        paths,
         encoding: args.encoding.map_or(defaults::ENCODING, Encoding::from),
-        sample_interval,
-        once: args.once,
-        timing: Timing::for_sample_interval(sample_interval),
-    };
+        retry_max: defaults::RETRY_MAX,
+        subscription_lists: vec![ResolvedSubscriptionList {
+            name: "cli".to_owned(),
+            prefix,
+            paths,
+            mode,
+            updates_only: args.updates_only,
+            outputs: BTreeSet::new(),
+        }],
+    });
+
+    let (samples, mut received) = mpsc::channel(64);
+    let collection = tokio::spawn(async move {
+        // A one-shot command reports failures instead of retrying.
+        if once {
+            return attempt_target(target, Timing::default(), samples).await;
+        }
+        let on_retry: OnRetry = Arc::new(|subscription_list, error, delay| {
+            eprintln!(
+                "{subscription_list}: {}; retrying in {delay:.1?}",
+                describe(error)
+            );
+        });
+        collect_target(target, Timing::default(), samples, on_retry).await
+    });
     let mut out = std::io::stdout();
-    // A one-shot command reports failures instead of retrying.
-    if request.once {
-        return collect(&request, &mut out).await;
+    // Ends when the collection drops its side of the channel.
+    while let Some(sample) = received.recv().await {
+        output::write_json(&mut out, &sample)?;
     }
-    keep_collecting(&request, &mut out, |error, delay| {
-        eprintln!("{}; retrying in {delay:.1?}", describe(error));
-    })
-    .await
+    collection.await?
 }
 
-/// An error followed by its causes, as transport errors hide them.
-fn describe(error: &(dyn Error + Send + Sync)) -> String {
+/// An error followed by its causes, as transport errors hide them. Causes which
+/// only repeat what is already said are skipped.
+fn describe(error: &dyn Error) -> String {
     let mut text = error.to_string();
     let mut cause = error.source();
     while let Some(error) = cause {
-        text = format!("{text}: {error}");
+        let message = error.to_string();
+        if !text.contains(&message) {
+            text = format!("{text}: {message}");
+        }
         cause = error.source();
     }
     text

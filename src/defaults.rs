@@ -34,13 +34,26 @@ pub const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 /// Shortest time between two HTTP/2 pings.
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Time between two HTTP/2 pings when the target may stay quiet: common gRPC
+/// servers close connections which ping more often without receiving data.
+pub const QUIET_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(310);
+
 /// Time a ping may stay unanswered before the link is declared dead.
 pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A subscription is stalled after this many sample intervals without data.
+/// Idle time before TCP starts probing a connection.
+pub const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(10);
+
+/// Time between two TCP probes.
+pub const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Unanswered TCP probes before the connection is dropped.
+pub const TCP_KEEPALIVE_RETRIES: u32 = 3;
+
+/// A subscription list is stalled after this many expected periods without data.
 pub const STALL_INTERVALS: u32 = 3;
 
-/// Shortest sample interval the stall detection is computed from.
+/// Shortest period the stall detection is computed from.
 pub const STALL_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
 /// First delay before reconnecting.

@@ -1,0 +1,10 @@
+[package]
+name = "astrawl"
+version = "0.1.0-alpha.1"
+edition = "2024"
+description = "A clustered, leaderless gNMI collector"
+license = "Apache-2.0"
+repository = "https://github.com/bathysnova/astrawl"
+readme = "README.md"
+
+[dependencies]

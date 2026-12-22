@@ -3,6 +3,8 @@
 // Each test crate includes this module and uses only part of it.
 #![allow(dead_code)]
 
+pub mod proxy;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -34,6 +36,7 @@ const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 pub struct FakeTarget {
     addr: SocketAddr,
     cut: watch::Sender<()>,
+    muted: watch::Sender<bool>,
     server: JoinHandle<()>,
     ca_certificate: Option<String>,
     /// Certificate and key signed by the authority of a secure target.
@@ -95,8 +98,10 @@ impl FakeTarget {
             .expect("bind fake target");
         let addr = listener.local_addr().expect("fake target address");
         let (cut, _) = watch::channel(());
+        let (muted, _) = watch::channel(false);
         let service = GNmiServer::new(Service {
             cut: cut.clone(),
+            muted: muted.clone(),
             require_credentials,
         });
         let server = tokio::spawn(async move {
@@ -109,6 +114,7 @@ impl FakeTarget {
         Self {
             addr,
             cut,
+            muted,
             server,
             ca_certificate,
             client_identity,
@@ -131,6 +137,11 @@ impl FakeTarget {
         self.addr.to_string()
     }
 
+    /// Stops sending samples, while keeping connections and streams open.
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.send_replace(muted);
+    }
+
     /// Ends every open subscription with an `UNAVAILABLE` status. The target
     /// keeps accepting new ones.
     pub fn disconnect(&self) {
@@ -147,6 +158,7 @@ impl Drop for FakeTarget {
 
 struct Service {
     cut: watch::Sender<()>,
+    muted: watch::Sender<bool>,
     require_credentials: bool,
 }
 
@@ -204,6 +216,7 @@ impl GNmi for Service {
             return Err(Status::unimplemented("POLL mode is not supported"));
         }
 
+        let muted = self.muted.subscribe();
         let (responses, stream) = mpsc::channel(16);
         tokio::spawn(async move {
             tokio::select! {
@@ -211,7 +224,7 @@ impl GNmi for Service {
                     let status = Status::unavailable("disconnected by the fake target");
                     let _ = responses.send(Err(status)).await;
                 }
-                () = publish(&list, &responses) => {}
+                () = publish(&list, &responses, muted) => {}
             }
         });
         Ok(Response::new(ReceiverStream::new(stream)))
@@ -220,7 +233,10 @@ impl GNmi for Service {
 
 /// Sends a first sample and the sync marker, then keeps sampling in STREAM mode
 /// until the client goes away.
-async fn publish(list: &SubscriptionList, responses: &Responses) {
+async fn publish(list: &SubscriptionList, responses: &Responses, mut muted: watch::Receiver<bool>) {
+    // An error means the target is gone, which `cut` handles.
+    let _ = muted.wait_for(|muted| !muted).await.map(drop);
+
     let interval = list
         .subscription
         .iter()
@@ -241,6 +257,7 @@ async fn publish(list: &SubscriptionList, responses: &Responses) {
     }
     for number in 1.. {
         tokio::time::sleep(interval).await;
+        let _ = muted.wait_for(|muted| !muted).await.map(drop);
         if responses.send(Ok(sample(list, number))).await.is_err() {
             return;
         }

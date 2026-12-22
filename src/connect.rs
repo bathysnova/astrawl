@@ -23,6 +23,8 @@ use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Uri};
 use tower::service_fn;
 
+use crate::collect::Timing;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -108,14 +110,18 @@ impl Credentials {
 }
 
 /// Opens a connection to `address`, given as `host:port`.
-pub(crate) async fn connect(address: &str, transport: &Transport) -> Result<Channel, BoxError> {
+pub(crate) async fn connect(
+    address: &str,
+    transport: &Transport,
+    timing: &Timing,
+) -> Result<Channel, BoxError> {
     let Transport::Tls {
         verification,
         server_name,
         identity,
     } = transport
     else {
-        let endpoint = endpoint(format!("http://{address}"))?;
+        let endpoint = endpoint(format!("http://{address}"), timing)?;
         return Ok(endpoint.connect().await?);
     };
 
@@ -125,7 +131,8 @@ pub(crate) async fn connect(address: &str, transport: &Transport) -> Result<Chan
             ClientTlsConfig::new().ca_certificate(Certificate::from_pem(pem))
         }
         Verification::Disabled => {
-            return connect_unverified(address, server_name.as_deref(), identity.as_ref()).await;
+            let (name, identity) = (server_name.as_deref(), identity.as_ref());
+            return connect_unverified(address, name, identity, timing).await;
         }
     };
     if let Some(name) = server_name {
@@ -134,12 +141,15 @@ pub(crate) async fn connect(address: &str, transport: &Transport) -> Result<Chan
     if let Some(identity) = identity {
         tls = tls.identity(Identity::from_pem(&identity.certificate, &identity.key));
     }
-    let endpoint = endpoint(format!("https://{address}"))?.tls_config(tls)?;
+    let endpoint = endpoint(format!("https://{address}"), timing)?.tls_config(tls)?;
     Ok(endpoint.connect().await?)
 }
 
-fn endpoint(url: String) -> Result<Endpoint, tonic::transport::Error> {
-    Ok(Endpoint::from_shared(url)?.connect_timeout(CONNECT_TIMEOUT))
+fn endpoint(url: String, timing: &Timing) -> Result<Endpoint, tonic::transport::Error> {
+    Ok(Endpoint::from_shared(url)?
+        .connect_timeout(CONNECT_TIMEOUT)
+        .http2_keep_alive_interval(timing.keepalive_interval)
+        .keep_alive_timeout(timing.keepalive_timeout))
 }
 
 /// TLS without certificate verification, which tonic does not offer: the
@@ -148,6 +158,7 @@ async fn connect_unverified(
     address: &str,
     server_name: Option<&str>,
     identity: Option<&ClientIdentity>,
+    timing: &Timing,
 ) -> Result<Channel, BoxError> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
@@ -165,8 +176,8 @@ async fn connect_unverified(
 
     // `http` keeps tonic from adding its own TLS, `origin` restores the scheme
     // announced to the target.
-    let endpoint =
-        endpoint(format!("http://{address}"))?.origin(format!("https://{address}").parse()?);
+    let endpoint = endpoint(format!("http://{address}"), timing)?
+        .origin(format!("https://{address}").parse()?);
     let host = match server_name {
         Some(name) => name,
         None => endpoint.uri().host().ok_or("the address has no host")?,

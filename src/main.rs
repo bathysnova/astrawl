@@ -2,7 +2,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use astrawl::collect::{Request, collect};
+use astrawl::collect::{Request, Timing, collect, keep_collecting};
 use astrawl::connect::{ClientIdentity, Credentials, Transport, Verification};
 use astrawl::path;
 use astrawl::proto::gnmi::{Encoding, Path};
@@ -137,14 +137,35 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 .map_err(|e| format!("{PASSWORD_VARIABLE}: {e}"))
         })
         .transpose()?;
+    let sample_interval = Duration::from_secs(args.sample_interval);
     let request = Request {
         address: args.address,
         transport,
         credentials,
         paths,
         encoding: args.encoding.into(),
-        sample_interval: Duration::from_secs(args.sample_interval),
+        sample_interval,
         once: args.once,
+        timing: Timing::for_sample_interval(sample_interval),
     };
-    collect(&request, &mut std::io::stdout()).await
+    let mut out = std::io::stdout();
+    // A one-shot command reports failures instead of retrying.
+    if request.once {
+        return collect(&request, &mut out).await;
+    }
+    keep_collecting(&request, &mut out, |error, delay| {
+        eprintln!("{}; retrying in {delay:.1?}", describe(error));
+    })
+    .await
+}
+
+/// An error followed by its causes, as transport errors hide them.
+fn describe(error: &(dyn Error + Send + Sync)) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        text = format!("{text}: {error}");
+        cause = error.source();
+    }
+    text
 }

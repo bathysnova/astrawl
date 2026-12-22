@@ -4,7 +4,7 @@ mod support;
 
 use std::time::Duration;
 
-use astrawl::collect::{Request, collect};
+use astrawl::collect::{Request, Timing, collect};
 use astrawl::connect::{ClientIdentity, Credentials, Transport, Verification};
 use astrawl::path;
 use astrawl::proto::gnmi::{Encoding, Path};
@@ -24,6 +24,7 @@ fn request(target: &FakeTarget, once: bool) -> Request {
         encoding: Encoding::Proto,
         sample_interval: Duration::from_millis(10),
         once,
+        timing: Timing::for_sample_interval(Duration::from_millis(10)),
     }
 }
 

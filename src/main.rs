@@ -1,10 +1,16 @@
 use std::error::Error;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use astrawl::collect::{Request, collect};
+use astrawl::connect::{ClientIdentity, Credentials, Transport, Verification};
 use astrawl::path;
 use astrawl::proto::gnmi::{Encoding, Path};
 use clap::{Parser, ValueEnum};
+
+/// Environment variable holding the password, which must not show in the
+/// process list as an argument would.
+const PASSWORD_VARIABLE: &str = "ASTRAWL_PASSWORD";
 
 /// Subscribes to a gNMI target and prints what it sends as JSON lines.
 #[derive(Parser)]
@@ -34,8 +40,39 @@ struct Args {
     #[arg(long)]
     once: bool,
 
-    /// Connect without TLS, which is the only supported way for now
-    #[arg(long, required = true)]
+    /// Certificate authority (PEM) to trust instead of the system ones
+    #[arg(long)]
+    tls_ca: Option<PathBuf>,
+
+    /// Do not verify the target certificate: exposes the session to interception
+    #[arg(long, conflicts_with = "tls_ca")]
+    tls_skip_verify: bool,
+
+    /// Client certificate (PEM) for mutual TLS
+    #[arg(long, requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+
+    /// Private key (PEM) of the client certificate
+    #[arg(long, requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+
+    /// Name expected in the target certificate, if not the host of the address
+    #[arg(long)]
+    tls_server_name: Option<String>,
+
+    /// Account on the target, with its password in ASTRAWL_PASSWORD
+    #[arg(long)]
+    username: Option<String>,
+
+    /// Connect without TLS, for labs only
+    #[arg(long, conflicts_with_all = [
+        "tls_ca",
+        "tls_skip_verify",
+        "tls_cert",
+        "tls_key",
+        "tls_server_name",
+        "username",
+    ])]
     insecure: bool,
 }
 
@@ -70,8 +107,40 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             })
         })
         .collect::<Result<_, path::ParseError>>()?;
+    let transport = if args.insecure {
+        Transport::Plaintext
+    } else {
+        let verification = match args.tls_ca {
+            _ if args.tls_skip_verify => Verification::Disabled,
+            Some(path) => Verification::Authority(std::fs::read(path)?),
+            None => Verification::SystemRoots,
+        };
+        // clap guarantees that both or none are given.
+        let identity = match (args.tls_cert, args.tls_key) {
+            (Some(certificate), Some(key)) => Some(ClientIdentity {
+                certificate: std::fs::read(certificate)?,
+                key: std::fs::read(key)?,
+            }),
+            _ => None,
+        };
+        Transport::Tls {
+            verification,
+            server_name: args.tls_server_name,
+            identity,
+        }
+    };
+    let credentials = args
+        .username
+        .map(|username| {
+            std::env::var(PASSWORD_VARIABLE)
+                .map(|password| Credentials { username, password })
+                .map_err(|e| format!("{PASSWORD_VARIABLE}: {e}"))
+        })
+        .transpose()?;
     let request = Request {
         address: args.address,
+        transport,
+        credentials,
         paths,
         encoding: args.encoding.into(),
         sample_interval: Duration::from_secs(args.sample_interval),

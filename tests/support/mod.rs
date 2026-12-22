@@ -1,5 +1,8 @@
 //! An in-process gNMI target producing predictable data.
 
+// Each test crate includes this module and uses only part of it.
+#![allow(dead_code)]
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -9,12 +12,17 @@ use astrawl::proto::gnmi::{
     SetRequest, SetResponse, SubscribeRequest, SubscribeResponse, SubscriptionList, TypedValue,
     Update, subscribe_request, subscribe_response, subscription_list, typed_value,
 };
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
-use tonic::transport::Server;
+use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status, Streaming};
+
+/// The only account accepted by a secure target.
+pub const USERNAME: &str = "admin";
+pub const PASSWORD: &str = "test-password";
 
 /// Used when a subscription does not set a sample interval.
 const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
@@ -27,27 +35,95 @@ pub struct FakeTarget {
     addr: SocketAddr,
     cut: watch::Sender<()>,
     server: JoinHandle<()>,
+    ca_certificate: Option<String>,
+    /// Certificate and key signed by the authority of a secure target.
+    client_identity: Option<(String, String)>,
 }
 
 impl FakeTarget {
-    /// Starts a target serving plaintext gRPC.
+    /// Starts a target serving plaintext gRPC to anyone.
     ///
     /// Panics if no local port can be bound, which only makes sense in tests.
     pub async fn start() -> Self {
+        Self::serve(Server::builder(), false, None, None).await
+    }
+
+    /// Starts a target behind TLS, with a certificate for `127.0.0.1` signed by
+    /// a new authority, which only accepts [`USERNAME`] and [`PASSWORD`].
+    pub async fn start_secure() -> Self {
+        Self::start_tls(false).await
+    }
+
+    /// Same as [`Self::start_secure`], also requiring a client certificate.
+    pub async fn start_mutual_tls() -> Self {
+        Self::start_tls(true).await
+    }
+
+    async fn start_tls(require_client_certificate: bool) -> Self {
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().expect("CA key"))
+            .expect("CA certificate");
+        let issue = |name: &str| {
+            let key = KeyPair::generate().expect("key");
+            let certificate = CertificateParams::new(vec![name.to_owned()])
+                .expect("certificate names")
+                .signed_by(&key, &ca)
+                .expect("certificate");
+            (certificate.pem(), key.serialize_pem())
+        };
+
+        let (certificate, key) = issue("127.0.0.1");
+        let mut tls = ServerTlsConfig::new().identity(Identity::from_pem(certificate, key));
+        if require_client_certificate {
+            tls = tls.client_ca_root(Certificate::from_pem(ca.pem()));
+        }
+        let server = Server::builder()
+            .tls_config(tls)
+            .expect("TLS configuration");
+        Self::serve(server, true, Some(ca.pem()), Some(issue("client"))).await
+    }
+
+    async fn serve(
+        mut server: Server,
+        require_credentials: bool,
+        ca_certificate: Option<String>,
+        client_identity: Option<(String, String)>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind fake target");
         let addr = listener.local_addr().expect("fake target address");
         let (cut, _) = watch::channel(());
-        let service = GNmiServer::new(Service { cut: cut.clone() });
+        let service = GNmiServer::new(Service {
+            cut: cut.clone(),
+            require_credentials,
+        });
         let server = tokio::spawn(async move {
-            Server::builder()
+            server
                 .add_service(service)
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await
                 .expect("serve fake target");
         });
-        Self { addr, cut, server }
+        Self {
+            addr,
+            cut,
+            server,
+            ca_certificate,
+            client_identity,
+        }
+    }
+
+    /// The PEM authority to trust, for a secure target.
+    pub fn ca_certificate(&self) -> Option<Vec<u8>> {
+        self.ca_certificate.clone().map(String::into_bytes)
+    }
+
+    /// A PEM certificate and key accepted by a secure target.
+    pub fn client_identity(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        let (certificate, key) = self.client_identity.clone()?;
+        Some((certificate.into_bytes(), key.into_bytes()))
     }
 
     /// The `host:port` a client connects to.
@@ -71,6 +147,7 @@ impl Drop for FakeTarget {
 
 struct Service {
     cut: watch::Sender<()>,
+    require_credentials: bool,
 }
 
 type Responses = mpsc::Sender<Result<SubscribeResponse, Status>>;
@@ -102,6 +179,12 @@ impl GNmi for Service {
         &self,
         request: Request<Streaming<SubscribeRequest>>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
+        let sent = |key| request.metadata().get(key).and_then(|v| v.to_str().ok());
+        if self.require_credentials
+            && (sent("username") != Some(USERNAME) || sent("password") != Some(PASSWORD))
+        {
+            return Err(Status::unauthenticated("wrong username or password"));
+        }
         // Subscribe before answering, so that a later `disconnect` is not missed.
         let mut cut = self.cut.subscribe();
         let mut requests = request.into_inner();

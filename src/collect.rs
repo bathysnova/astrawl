@@ -5,16 +5,14 @@ use std::io;
 use std::time::Duration;
 
 use tokio_stream::StreamExt;
-use tonic::transport::Endpoint;
 
+use crate::connect::{Credentials, Transport, connect};
 use crate::output;
 use crate::proto::gnmi::g_nmi_client::GNmiClient;
 use crate::proto::gnmi::{
     Encoding, Path, SubscribeRequest, Subscription, SubscriptionList, SubscriptionMode,
     subscribe_request, subscribe_response, subscription_list,
 };
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A single notification can exceed the 4 MiB gRPC default on large devices.
 const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
@@ -24,6 +22,10 @@ const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 pub struct Request {
     /// `host:port` of the target.
     pub address: String,
+    /// Protection of the connection.
+    pub transport: Transport,
+    /// Sent to the target when set.
+    pub credentials: Option<Credentials>,
     /// Paths to subscribe to.
     pub paths: Vec<Path>,
     /// Encoding asked from the target.
@@ -36,23 +38,22 @@ pub struct Request {
 
 /// Subscribes to a target and writes what it sends to `out` as JSON lines.
 ///
-/// The connection is **not encrypted**: TLS is not supported yet.
-///
 /// Returns once the current state is received when `once` is set. A streaming
 /// subscription only returns with an error, including when the target closes it.
 pub async fn collect(
     request: &Request,
     out: &mut impl io::Write,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let channel = Endpoint::from_shared(format!("http://{}", request.address))?
-        .connect_timeout(CONNECT_TIMEOUT)
-        .connect()
-        .await?;
+    let channel = connect(&request.address, &request.transport).await?;
     let mut client = GNmiClient::new(channel).max_decoding_message_size(MAX_MESSAGE_SIZE);
 
     // The request side stays open: some targets treat its end as a cancellation.
     let requests = tokio_stream::once(subscribe_message(request)).chain(tokio_stream::pending());
-    let mut responses = client.subscribe(requests).await?.into_inner();
+    let mut call = tonic::Request::new(requests);
+    if let Some(credentials) = &request.credentials {
+        credentials.apply(call.metadata_mut())?;
+    }
+    let mut responses = client.subscribe(call).await?.into_inner();
 
     while let Some(response) = responses.message().await? {
         match response.response {

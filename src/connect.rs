@@ -5,11 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-use socket2::{SockRef, TcpKeepalive};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
@@ -18,12 +14,11 @@ use tokio_rustls::rustls::crypto::{
 };
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
-
+use tokio_rustls::rustls::sign::CertifiedKey;
+use tokio_rustls::rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tonic::Status;
 use tonic::metadata::{MetadataMap, MetadataValue};
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Uri};
-use tower::service_fn;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
 use crate::config::Secret;
 use crate::defaults;
@@ -37,6 +32,7 @@ pub enum Transport {
     /// TLS.
     Tls {
         /// How the target certificate is checked.
+        #[serde(default)]
         verification: Verification,
         /// Name sent to the target and expected in its certificate, when it
         /// differs from the host of the address.
@@ -49,10 +45,11 @@ pub enum Transport {
 }
 
 /// How the certificate of a target is checked.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verification {
     /// Against the authorities trusted by the system.
+    #[default]
     SystemRoots,
     /// Against these PEM authorities *instead of* the system ones.
     Authority(String),
@@ -75,10 +72,6 @@ impl fmt::Debug for ClientIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientIdentity").finish_non_exhaustive()
     }
-}
-
-fn clear_key(identity: &ClientIdentity) -> Result<&str, BoxError> {
-    Ok(identity.key.expose().ok_or("the client key is sealed")?)
 }
 
 /// Username and password, sent as gRPC metadata with each call.
@@ -126,6 +119,54 @@ pub(crate) struct Keepalive {
     pub(crate) timeout: Duration,
 }
 
+impl Transport {
+    /// Whether the certificates, key and server name can be used, so that a
+    /// mistake is reported when configured and not when connecting.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        let Self::Tls {
+            verification,
+            server_name,
+            identity,
+        } = self
+        else {
+            return Ok(());
+        };
+        if let Verification::Authority(pem) = verification {
+            let mut roots = RootCertStore::empty();
+            for certificate in certificates(pem).map_err(|e| format!("authority: {e}"))? {
+                roots
+                    .add(certificate)
+                    .map_err(|e| format!("authority: {e}"))?;
+            }
+        }
+        if let Some(name) = server_name {
+            ServerName::try_from(name.as_str()).map_err(|_| format!("server name {name:?}"))?;
+        }
+        if let Some(identity) = identity {
+            let chain = certificates(&identity.certificate)
+                .map_err(|e| format!("client certificate: {e}"))?;
+            let key = identity.key.expose().ok_or("the client key is sealed")?;
+            let key = PrivateKeyDer::from_pem_slice(key.as_bytes())
+                .map_err(|e| format!("client key: {e}"))?;
+            // Also checks that the key is the one of the certificate.
+            CertifiedKey::from_der(chain, key, &aws_lc_rs::default_provider())
+                .map_err(|e| format!("client certificate and key: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// The certificates of a PEM text, which must hold at least one.
+fn certificates(pem: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+    let found: Vec<_> = CertificateDer::pem_slice_iter(pem.as_bytes())
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    if found.is_empty() {
+        return Err("no PEM certificate".to_owned());
+    }
+    Ok(found)
+}
+
 /// A channel to `address`, given as `host:port`, which connects when first used
 /// and again after a failure.
 ///
@@ -135,6 +176,7 @@ pub(crate) fn channel(
     transport: &Transport,
     keepalive: Keepalive,
 ) -> Result<Channel, BoxError> {
+    transport.check()?;
     let Transport::Tls {
         verification,
         server_name,
@@ -144,24 +186,27 @@ pub(crate) fn channel(
         return Ok(endpoint(format!("http://{address}"), keepalive)?.connect_lazy());
     };
 
-    let mut tls = match verification {
-        Verification::SystemRoots => ClientTlsConfig::new().with_native_roots(),
-        Verification::Authority(pem) => {
-            ClientTlsConfig::new().ca_certificate(Certificate::from_pem(pem))
-        }
-        Verification::Disabled => {
-            let (name, identity) = (server_name.as_deref(), identity.as_ref());
-            return unverified_channel(address, name, identity, keepalive);
-        }
-    };
+    // Without its own timeout, a stuck handshake would hold the channel forever.
+    let mut tls = ClientTlsConfig::new().timeout(defaults::CONNECT_TIMEOUT);
+    match verification {
+        Verification::SystemRoots => tls = tls.with_native_roots(),
+        Verification::Authority(pem) => tls = tls.ca_certificate(Certificate::from_pem(pem)),
+        Verification::Disabled => {}
+    }
     if let Some(name) = server_name {
         tls = tls.domain_name(name);
     }
     if let Some(identity) = identity {
-        let key = clear_key(identity)?;
+        let key = identity.key.expose().ok_or("the client key is sealed")?;
         tls = tls.identity(Identity::from_pem(&identity.certificate, key));
     }
-    let endpoint = endpoint(format!("https://{address}"), keepalive)?.tls_config(tls)?;
+    let endpoint = endpoint(format!("https://{address}"), keepalive)?;
+    let endpoint = if *verification == Verification::Disabled {
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        endpoint.tls_config_with_verifier(tls, Arc::new(NoVerification(provider)))?
+    } else {
+        endpoint.tls_config(tls)?
+    };
     Ok(endpoint.connect_lazy())
 }
 
@@ -174,61 +219,6 @@ fn endpoint(url: String, keepalive: Keepalive) -> Result<Endpoint, tonic::transp
         .tcp_keepalive(Some(defaults::TCP_KEEPALIVE_IDLE))
         .tcp_keepalive_interval(Some(defaults::TCP_KEEPALIVE_INTERVAL))
         .tcp_keepalive_retries(Some(defaults::TCP_KEEPALIVE_RETRIES)))
-}
-
-/// TLS without certificate verification, which tonic does not offer: the
-/// handshake is done here and tonic sees an already established stream.
-fn unverified_channel(
-    address: &str,
-    server_name: Option<&str>,
-    identity: Option<&ClientIdentity>,
-    keepalive: Keepalive,
-) -> Result<Channel, BoxError> {
-    let provider = Arc::new(aws_lc_rs::default_provider());
-    let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoVerification(provider)));
-    let mut config = match identity {
-        Some(identity) => builder.with_client_auth_cert(
-            CertificateDer::pem_slice_iter(identity.certificate.as_bytes())
-                .collect::<Result<_, _>>()?,
-            PrivateKeyDer::from_pem_slice(clear_key(identity)?.as_bytes())?,
-        )?,
-        None => builder.with_no_client_auth(),
-    };
-    config.alpn_protocols = vec![b"h2".to_vec()];
-
-    // `http` keeps tonic from adding its own TLS, `origin` restores the scheme
-    // announced to the target.
-    let endpoint = endpoint(format!("http://{address}"), keepalive)?
-        .origin(format!("https://{address}").parse()?);
-    let host = match server_name {
-        Some(name) => name,
-        None => endpoint.uri().host().ok_or("the address has no host")?,
-    };
-    // IPv6 addresses are bracketed in URLs, but not in server names.
-    let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())?;
-
-    let connector = TlsConnector::from(Arc::new(config));
-    let address = address.to_owned();
-    Ok(
-        endpoint.connect_with_connector_lazy(service_fn(move |_: Uri| {
-            let (connector, address, name) = (connector.clone(), address.clone(), name.clone());
-            async move {
-                let tcp = TcpStream::connect(address).await?;
-                tcp.set_nodelay(true)?;
-                // tonic only configures the sockets it opens itself.
-                let probes = TcpKeepalive::new()
-                    .with_time(defaults::TCP_KEEPALIVE_IDLE)
-                    .with_interval(defaults::TCP_KEEPALIVE_INTERVAL)
-                    .with_retries(defaults::TCP_KEEPALIVE_RETRIES);
-                SockRef::from(&tcp).set_tcp_keepalive(&probes)?;
-                let tls = connector.connect(name, tcp).await?;
-                Ok::<_, std::io::Error>(TokioIo::new(tls))
-            }
-        })),
-    )
 }
 
 /// Accepts any certificate. Handshake signatures are still checked, so the peer

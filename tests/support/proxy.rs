@@ -2,6 +2,8 @@
 //! stay open and nothing tells either side.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -17,6 +19,17 @@ pub struct Proxy {
 impl Proxy {
     /// Relays a random local port to `upstream`, given as `host:port`.
     pub async fn start(upstream: String) -> Self {
+        Self::serve(upstream, false).await
+    }
+
+    /// Same as [`Self::start`], but the first connection is accepted and then
+    /// left without a single byte relayed, as a stuck handshake.
+    pub async fn start_stuck_once(upstream: String) -> Self {
+        Self::serve(upstream, true).await
+    }
+
+    async fn serve(upstream: String, stuck_once: bool) -> Self {
+        let stuck = Arc::new(AtomicBool::new(stuck_once));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
         let addr = listener.local_addr().expect("proxy address");
         let (freeze, _) = watch::channel(());
@@ -25,6 +38,13 @@ impl Proxy {
             while let Ok((client, _)) = listener.accept().await {
                 // Subscribed now, so that only later freezes apply.
                 let frozen = sender.subscribe();
+                if stuck.swap(false, Ordering::SeqCst) {
+                    tokio::spawn(async move {
+                        let _open = client;
+                        std::future::pending::<()>().await;
+                    });
+                    continue;
+                }
                 tokio::spawn(relay(client, upstream.clone(), frozen));
             }
         });

@@ -242,6 +242,7 @@ async fn resolved(
         "encoding": target.encoding.as_str_name(),
         "retry_max": u64::try_from(target.retry_max.as_nanos()).unwrap_or(u64::MAX),
         "subscription_lists": lists,
+        "conflicts": target.conflicts.iter().map(ToString::to_string).collect::<Vec<_>>(),
     })))
 }
 

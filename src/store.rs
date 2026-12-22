@@ -2,14 +2,14 @@
 //!
 //! `config.json` holds every object with a version, and a tombstone for the
 //! removed ones, which replication will need. Secrets are encrypted with the
-//! key of the node.
+//! key of the node. The file is not meant to be edited by hand.
 
 mod crypto;
 
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,6 +25,8 @@ const FORMAT: u32 = 1;
 const CONFIG_FILE: &str = "config.json";
 const KEY_FILE: &str = "key";
 const LOCK_FILE: &str = "lock";
+/// Where the secrets of [`Store::seal`] are considered to be.
+const FILE_PLACE: &str = "file";
 
 /// An object, or the fact that it was removed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,10 +114,29 @@ impl Document {
             | update(&mut self.outputs, &config.outputs, version)
     }
 
-    fn settings_mut(&mut self) -> impl Iterator<Item = &mut Settings> {
-        let templates = self.templates.values_mut().filter_map(|o| o.value.as_mut());
-        let targets = self.targets.values_mut().filter_map(|o| o.value.as_mut());
-        templates.chain(targets.map(|target| &mut target.settings))
+    /// The settings of every object, with the place they are kept at.
+    fn settings_mut(&mut self) -> impl Iterator<Item = (String, &mut Settings)> {
+        let templates = self
+            .templates
+            .iter_mut()
+            .filter_map(|(name, o)| Some((format!("templates/{name}"), o.value.as_mut()?)));
+        let targets = self.targets.iter_mut().filter_map(|(name, o)| {
+            Some((format!("targets/{name}"), &mut o.value.as_mut()?.settings))
+        });
+        templates.chain(targets)
+    }
+
+    /// Applies `change` to every secret, with the place it is kept at.
+    fn each_secret(
+        &mut self,
+        change: impl Fn(&str, &mut Secret) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        for (place, settings) in self.settings_mut() {
+            for (field, secret) in settings.secrets_mut() {
+                change(&format!("{place}/{field}"), secret)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -130,7 +151,7 @@ pub enum StoreError {
     Corrupted(PathBuf, String),
     /// Written by a version of Astrawl using another layout.
     UnsupportedFormat(u32),
-    /// The configuration holds secrets, but their key is not there.
+    /// There is a configuration, but its key is not there.
     MissingKey(PathBuf),
     /// A secret cannot be decrypted: this is not the key which sealed it.
     WrongKey,
@@ -197,30 +218,36 @@ impl Store {
         let lock = private(OpenOptions::new().write(true).create(true))
             .open(&lock_path)
             .map_err(at(&lock_path))?;
-        lock.try_lock()
-            .map_err(|_| StoreError::Locked(directory.to_owned()))?;
+        lock.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => StoreError::Locked(directory.to_owned()),
+            TryLockError::Error(error) => StoreError::Io(lock_path.clone(), error),
+        })?;
+        warn_if_exposed(directory);
 
         let config_path = directory.join(CONFIG_FILE);
         let key_path = key_file.map_or_else(|| directory.join(KEY_FILE), Path::to_owned);
         let saved = match fs::read(&config_path) {
             Ok(bytes) => Some(parse(&config_path, &bytes)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(StoreError::Io(config_path, error)),
+            Err(error) => return Err(StoreError::Io(config_path.clone(), error)),
         };
         let key = match Key::read(&key_path)? {
             Some(key) => key,
             None if saved.is_none() => Key::generate(&key_path)?,
             None => return Err(StoreError::MissingKey(key_path)),
         };
+        warn_if_exposed(&key_path);
         let mut document = saved.unwrap_or_else(|| Document {
             format: FORMAT,
             ..Default::default()
         });
-        for settings in document.settings_mut() {
-            for secret in settings.secrets_mut() {
-                key.open(secret)?;
+        document.each_secret(|place, secret| {
+            if secret.expose().is_some() {
+                let reason = format!("{place} is in clear: this file is not edited by hand");
+                return Err(StoreError::Corrupted(config_path.clone(), reason));
             }
-        }
+            key.open(place, secret)
+        })?;
 
         Ok(Self {
             directory: directory.to_owned(),
@@ -263,7 +290,7 @@ impl Store {
     /// Encrypts a text with the key of the node.
     pub(crate) fn seal(&self, clear: &str) -> Result<String, StoreError> {
         let mut secret = Secret::new(clear);
-        self.key.seal(&mut secret)?;
+        self.key.seal(FILE_PLACE, &mut secret)?;
         secret
             .sealed()
             .map(str::to_owned)
@@ -273,7 +300,7 @@ impl Store {
     /// Decrypts what [`Store::seal`] produced.
     pub(crate) fn unseal(&self, sealed: &str) -> Result<String, StoreError> {
         let mut secret = Secret::from_sealed(sealed.trim().to_owned());
-        self.key.open(&mut secret)?;
+        self.key.open(FILE_PLACE, &mut secret)?;
         secret
             .expose()
             .map(str::to_owned)
@@ -329,6 +356,9 @@ impl Store {
                 && name
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+                // Normalized away in URLs.
+                && name != "."
+                && name != ".."
         };
         if let Some(name) = names.find(|name| !valid(name)) {
             return Err(StoreError::InvalidName(name.clone()));
@@ -338,7 +368,7 @@ impl Store {
             .templates
             .values()
             .chain(config.targets.values().map(|t| &t.settings));
-        if settings.any(|s| s.clone().secrets_mut().any(|s| s.expose().is_none())) {
+        if settings.any(|s| s.clone().secrets_mut().any(|(_, s)| s.expose().is_none())) {
             return Err(StoreError::SealedSecret);
         }
 
@@ -355,11 +385,7 @@ impl Store {
     /// Replaces `config.json` atomically: a crash leaves the old or the new one.
     fn save(&self, document: &Document) -> Result<(), StoreError> {
         let mut sealed = document.clone();
-        for settings in sealed.settings_mut() {
-            for secret in settings.secrets_mut() {
-                self.key.seal(secret)?;
-            }
-        }
+        sealed.each_secret(|place, secret| self.key.seal(place, secret))?;
         let path = self.directory.join(CONFIG_FILE);
         let bytes = serde_json::to_vec_pretty(&sealed)
             .map_err(|e| StoreError::Corrupted(path.clone(), e.to_string()))?;
@@ -410,10 +436,27 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(&temporary, path)?;
-    // Makes the rename itself durable.
+    // Makes the rename itself durable. The new file is already in place, so a
+    // failure here must not be reported as if nothing had changed.
     #[cfg(unix)]
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        File::open(parent)?.sync_all()?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Err(error) = File::open(parent).and_then(|directory| directory.sync_all())
+    {
+        eprintln!("warning: {}: cannot sync: {error}", parent.display());
     }
     Ok(())
+}
+
+/// Warns when others than its owner can access what holds secrets. Not refused:
+/// mounted secrets, as Docker provides them, are often readable by all.
+fn warn_if_exposed(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = fs::metadata(path)
+            && metadata.permissions().mode() & 0o077 != 0
+        {
+            eprintln!("warning: {} is accessible to other users", path.display());
+        }
+    }
 }

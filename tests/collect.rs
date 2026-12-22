@@ -35,15 +35,17 @@ async fn receive(receiver: &mut mpsc::Receiver<TargetNotification>) -> TargetNot
         .expect("the collection stopped")
 }
 
+type Collection = tokio::task::JoinHandle<Result<(), String>>;
+
 /// Starts collecting in the background, without retries.
-fn start(target: ResolvedTarget) -> mpsc::Receiver<TargetNotification> {
+fn start(target: ResolvedTarget) -> (mpsc::Receiver<TargetNotification>, Collection) {
     let (sender, receiver) = mpsc::channel(16);
-    tokio::spawn(async move {
+    let collection = tokio::spawn(async move {
         attempt_target(Arc::new(target), Timing::default(), sender)
             .await
             .map_err(|e| e.to_string())
     });
-    receiver
+    (receiver, collection)
 }
 
 #[tokio::test]
@@ -71,7 +73,7 @@ async fn once_gets_the_current_state() {
 #[tokio::test]
 async fn a_cut_stream_is_an_error() {
     let fake = FakeTarget::start().await;
-    let mut notifications = start(target(fake.address(), FAST_SAMPLE));
+    let (mut notifications, collection) = start(target(fake.address(), FAST_SAMPLE));
     receive(&mut notifications).await;
     receive(&mut notifications).await;
 
@@ -82,6 +84,8 @@ async fn a_cut_stream_is_an_error() {
     tokio::time::timeout(Duration::from_secs(5), ended)
         .await
         .expect("the collection did not end");
+    let error = collection.await.unwrap().unwrap_err();
+    assert!(error.contains("disconnected by the fake target"), "{error}");
 }
 
 #[tokio::test]
@@ -126,7 +130,7 @@ async fn on_change_sends_when_something_changes() {
     let mode = Mode::Stream(SubscriptionMode::OnChange {
         heartbeat_interval: None,
     });
-    let mut notifications = start(target(fake.address(), mode));
+    let (mut notifications, _collection) = start(target(fake.address(), mode));
     assert_eq!(number(&receive(&mut notifications).await), 0);
 
     let early = tokio::time::timeout(Duration::from_millis(300), notifications.recv()).await;
@@ -141,7 +145,7 @@ async fn updates_only_skips_the_initial_state() {
     let fake = FakeTarget::start().await;
     let mut target = target(fake.address(), FAST_SAMPLE);
     target.subscription_lists[0].updates_only = true;
-    let mut notifications = start(target);
+    let (mut notifications, _collection) = start(target);
 
     assert_eq!(number(&receive(&mut notifications).await), 1);
 }

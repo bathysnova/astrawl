@@ -21,6 +21,10 @@ impl std::error::Error for ParseError {}
 /// `/` alone is the root. Inside a key value, `/` is literal and `]` and `\`
 /// are escaped with `\`. The origin is not part of the path string.
 pub fn parse(path: &str) -> Result<Vec<PathElem>, ParseError> {
+    // Would silently subscribe to the whole tree.
+    if path.is_empty() {
+        return Err(ParseError("empty path, the root is written /"));
+    }
     let mut elems = Vec::new();
     let mut chars = path.strip_prefix('/').unwrap_or(path).chars().peekable();
 
@@ -32,12 +36,19 @@ pub fn parse(path: &str) -> Result<Vec<PathElem>, ParseError> {
         if elem.name.is_empty() {
             return Err(ParseError("empty element name"));
         }
+        if elem.name.contains(']') {
+            return Err(ParseError("unexpected ]"));
+        }
+        if elems.is_empty() && elem.name.ends_with(':') {
+            return Err(ParseError("the origin goes in its own setting"));
+        }
 
         while chars.next_if_eq(&'[').is_some() {
             let mut key = String::new();
             loop {
                 match chars.next() {
                     Some('=') => break,
+                    Some(']' | '[' | '/') => return Err(ParseError("key without a value")),
                     Some(c) => key.push(c),
                     None => return Err(ParseError("key without a value")),
                 }
@@ -54,7 +65,9 @@ pub fn parse(path: &str) -> Result<Vec<PathElem>, ParseError> {
             if key.is_empty() {
                 return Err(ParseError("empty key name"));
             }
-            elem.key.insert(key, value);
+            if elem.key.insert(key, value).is_some() {
+                return Err(ParseError("key given twice"));
+            }
         }
 
         if chars.next().is_some_and(|c| c != '/') {
@@ -109,7 +122,19 @@ mod tests {
 
     #[test]
     fn rejects_malformed_paths() {
-        for path in ["//a", "a//b", "a[k]", "a[k=v", "a[=v]", "a[k=v]b"] {
+        for path in [
+            "",
+            "//a",
+            "a//b",
+            "a[k]",
+            "a[k]/b[c=d]",
+            "a[k=v",
+            "a[=v]",
+            "a[k=v]b",
+            "a[k=1][k=2]",
+            "openconfig:/interfaces",
+            "/a]b",
+        ] {
             assert!(parse(path).is_err(), "{path} was accepted");
         }
     }

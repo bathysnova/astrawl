@@ -9,9 +9,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tokio_stream::StreamExt;
 use tonic::Code;
 use tonic::transport::Channel;
@@ -55,6 +55,10 @@ pub struct Timing {
     pub stall_intervals: u32,
     /// First delay before reconnecting. The longest is a target setting.
     pub retry_min: Duration,
+    /// Longest wait between two messages of the initial state.
+    pub initial_state_timeout: Duration,
+    /// Time before trying refused credentials again.
+    pub auth_retry: Duration,
 }
 
 impl Default for Timing {
@@ -65,6 +69,8 @@ impl Default for Timing {
             stall_min_interval: defaults::STALL_MIN_INTERVAL,
             stall_intervals: defaults::STALL_INTERVALS,
             retry_min: defaults::RETRY_MIN,
+            initial_state_timeout: defaults::INITIAL_STATE_TIMEOUT,
+            auth_retry: defaults::AUTH_RETRY,
         }
     }
 }
@@ -77,8 +83,9 @@ impl Timing {
             .saturating_mul(self.stall_intervals)
     }
 
-    /// Pings are never more frequent than the data: common gRPC servers close
-    /// connections which ping repeatedly while they have nothing to send.
+    /// Pings follow the most frequent data the lists promise, as common gRPC
+    /// servers close connections which ping repeatedly while they have nothing
+    /// to send. A list the target refuses still counts.
     pub(crate) fn keepalive(&self, target: &ResolvedTarget) -> Keepalive {
         let interval = self.keepalive_interval.unwrap_or_else(|| {
             target
@@ -87,7 +94,10 @@ impl Timing {
                 .filter_map(|s| period(s.mode))
                 .min()
                 .map_or(defaults::QUIET_KEEPALIVE_INTERVAL, |p| {
-                    p.max(defaults::KEEPALIVE_INTERVAL)
+                    p.clamp(
+                        defaults::KEEPALIVE_INTERVAL,
+                        defaults::QUIET_KEEPALIVE_INTERVAL,
+                    )
                 })
         });
         Keepalive {
@@ -168,8 +178,9 @@ pub type OnRetry = Arc<dyn Fn(&str, &str, &CollectError, Duration) + Send + Sync
 /// Collects every subscription list of a target, reconnecting after failures, and
 /// sends what arrives to `notifications`.
 ///
-/// Failures which only a configuration change can fix, such as a wrong
-/// password, wait the longest delay to avoid locking the account on the device.
+/// Failures which retrying alone will not fix wait the longest delay. Refused
+/// credentials are tried again by one list at a time, after
+/// [`Timing::auth_retry`], to avoid locking the account on the device.
 ///
 /// Returns once every `Once` subscription list got the current state, which never
 /// happens with streaming ones. Dropping the future stops the collection.
@@ -207,11 +218,16 @@ async fn run(
 
     // Aborts the remaining subscription lists when dropped.
     let mut tasks = JoinSet::new();
-    let connection = Arc::new(Connection::from(&*target));
+    let (_retry_max, longest) = watch::channel(target.retry_max);
+    let session = Session {
+        channel,
+        connection: Arc::new(Connection::from(&*target)),
+        login: Login::default(),
+        retry_max: longest,
+    };
     for list in &target.subscription_lists {
         let (call, _) = Call::new(
-            channel.clone(),
-            connection.clone(),
+            session.clone(),
             list.clone(),
             timing.clone(),
             notifications.clone(),
@@ -233,7 +249,6 @@ pub(crate) struct Connection {
     transport: Transport,
     credentials: Option<Credentials>,
     encoding: Encoding,
-    retry_max: Duration,
 }
 
 impl From<&ResolvedTarget> for Connection {
@@ -244,15 +259,39 @@ impl From<&ResolvedTarget> for Connection {
             transport: target.transport.clone(),
             credentials: target.credentials.clone(),
             encoding: target.encoding,
-            retry_max: target.retry_max,
         }
     }
 }
 
+/// What the target said of the credentials, shared by its subscription lists.
+#[derive(Default)]
+pub(crate) enum Credential {
+    /// Not tried yet: one list at a time may find out.
+    #[default]
+    Unproven,
+    Accepted,
+    /// Not to be tried again before `until`.
+    Refused {
+        until: Instant,
+        message: String,
+    },
+}
+
+pub(crate) type Login = Arc<Mutex<Credential>>;
+
+/// What the calls to one target use together.
+#[derive(Clone)]
+pub(crate) struct Session {
+    pub(crate) channel: Channel,
+    pub(crate) connection: Arc<Connection>,
+    pub(crate) login: Login,
+    /// Longest delay before reconnecting, which can change at any time.
+    pub(crate) retry_max: watch::Receiver<Duration>,
+}
+
 /// One subscription list of a target.
 pub(crate) struct Call {
-    channel: Channel,
-    connection: Arc<Connection>,
+    session: Session,
     list: ResolvedSubscriptionList,
     /// Can change without subscribing again.
     outputs: watch::Receiver<Arc<BTreeSet<Name>>>,
@@ -263,16 +302,14 @@ pub(crate) struct Call {
 impl Call {
     /// Also returns what changes the outputs of the data still to come.
     pub(crate) fn new(
-        channel: Channel,
-        connection: Arc<Connection>,
+        session: Session,
         list: ResolvedSubscriptionList,
         timing: Timing,
         notifications: mpsc::Sender<TargetNotification>,
     ) -> (Self, watch::Sender<Arc<BTreeSet<Name>>>) {
         let (sender, outputs) = watch::channel(Arc::new(list.outputs.clone()));
         let call = Self {
-            channel,
-            connection,
+            session,
             list,
             outputs,
             timing,
@@ -283,8 +320,9 @@ impl Call {
 
     /// Attempts until success, or once without `on_retry`.
     pub(crate) async fn keep(self, on_retry: Option<OnRetry>) -> Result<(), CollectError> {
-        let mut backoff = Backoff::new(self.timing.retry_min, self.connection.retry_max);
+        let mut backoff = Backoff::new(self.timing.retry_min, *self.session.retry_max.borrow());
         loop {
+            let started = Instant::now();
             let mut received = false;
             let error = match self.attempt(&mut received).await {
                 Ok(()) => return Ok(()),
@@ -294,14 +332,32 @@ impl Call {
             let Some(on_retry) = &on_retry else {
                 return Err(error);
             };
-            if received {
+            let retry_max = *self.session.retry_max.borrow();
+            backoff.set_max(retry_max);
+            // Only a call which held shows that the target recovered: one which
+            // sends a message and fails would otherwise be retried at once.
+            if received && started.elapsed() >= retry_max {
                 backoff.reset();
             }
-            if matches!(&error, CollectError::Target(status) if is_permanent(status.code())) {
+            let code = match &error {
+                CollectError::Target(status) => Some(status.code()),
+                _ => None,
+            };
+            if code.is_some_and(is_permanent) {
                 backoff.saturate();
             }
-            let delay = backoff.delay();
-            on_retry(&self.connection.name, &self.list.name, &error, delay);
+            let mut delay = backoff.delay();
+            if code == Some(Code::Unauthenticated)
+                && let Credential::Refused { until, .. } = &*self.session.login.lock().await
+            {
+                delay = until.saturating_duration_since(Instant::now());
+            }
+            on_retry(
+                &self.session.connection.name,
+                &self.list.name,
+                &error,
+                delay,
+            );
             tokio::time::sleep(delay).await;
         }
     }
@@ -310,33 +366,61 @@ impl Call {
     /// something.
     async fn attempt(&self, received: &mut bool) -> Result<(), CollectError> {
         let list = &self.list;
-        let mut client = GNmiClient::new(self.channel.clone())
+        let connection = &self.session.connection;
+        let mut client = GNmiClient::new(self.session.channel.clone())
             .max_decoding_message_size(defaults::MAX_MESSAGE_SIZE);
 
         // The request side stays open: some targets treat its end as a
         // cancellation.
-        let requests = tokio_stream::once(request(self.connection.encoding, list))
-            .chain(tokio_stream::pending());
+        let requests =
+            tokio_stream::once(request(connection.encoding, list)).chain(tokio_stream::pending());
         let mut call = tonic::Request::new(requests);
-        if let Some(credentials) = &self.connection.credentials {
+        let mut login = None;
+        if let Some(credentials) = &connection.credentials {
             credentials
                 .apply(call.metadata_mut())
                 .map_err(CollectError::Target)?;
+            let state = self.session.login.lock().await;
+            match &*state {
+                Credential::Refused { until, message } if *until > Instant::now() => {
+                    let status = tonic::Status::unauthenticated(message.clone());
+                    return Err(CollectError::Target(status));
+                }
+                Credential::Accepted => {}
+                // Held until the target answers, so that the others wait.
+                _ => login = Some(state),
+            }
         }
 
-        // The initial state is always expected, whatever the mode.
-        let initial = self
-            .timing
-            .stall_after(period(list.mode).unwrap_or(defaults::SAMPLE_INTERVAL));
-        let mut stall = Some(initial);
-        let mut responses = expect(stall, client.subscribe(call)).await?.into_inner();
+        // The target must send its state, or its end, whatever the mode.
+        let mut stall = Some(self.timing.initial_state_timeout);
+        let subscribed = expect(stall, client.subscribe(call)).await;
+        if let Some(state) = &mut login {
+            match &subscribed {
+                Ok(_) => **state = Credential::Accepted,
+                Err(error) => self.refuse(state, error),
+            }
+        }
+        drop(login);
+        let mut responses = subscribed?.into_inner();
 
-        while let Some(response) = expect(stall, responses.message()).await? {
+        loop {
+            let response = match expect(stall, responses.message()).await {
+                Ok(Some(response)) => response,
+                Ok(None) => return Err(CollectError::Closed),
+                Err(error) => {
+                    if connection.credentials.is_some() {
+                        self.refuse(&mut *self.session.login.lock().await, &error);
+                    }
+                    return Err(error);
+                }
+            };
             *received = true;
+            #[allow(deprecated)] // Older devices report errors in the stream.
             match response.response {
                 Some(subscribe_response::Response::Update(notification)) => {
                     let item = TargetNotification {
-                        target: self.connection.name.clone(),
+                        target: connection.name.clone(),
                         subscription_list: list.name.clone(),
                         outputs: self.outputs.borrow().clone(),
                         notification,
@@ -352,10 +436,25 @@ impl Call {
                     }
                     stall = period(list.mode).map(|p| self.timing.stall_after(p));
                 }
-                _ => {}
+                Some(subscribe_response::Response::Error(error)) => {
+                    let status = tonic::Status::unknown(error.message);
+                    return Err(CollectError::Target(status));
+                }
+                None => {}
             }
         }
-        Err(CollectError::Closed)
+    }
+
+    /// Records that the credentials were refused, if that is what `error` says.
+    fn refuse(&self, state: &mut Credential, error: &CollectError) {
+        if let CollectError::Target(status) = error
+            && status.code() == Code::Unauthenticated
+        {
+            *state = Credential::Refused {
+                until: Instant::now() + self.timing.auth_retry,
+                message: status.message().to_owned(),
+            };
+        }
     }
 }
 
@@ -467,6 +566,7 @@ mod tests {
             encoding: defaults::ENCODING,
             retry_max: defaults::RETRY_MAX,
             subscription_lists,
+            conflicts: Vec::new(),
         }
     }
 

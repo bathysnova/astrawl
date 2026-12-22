@@ -6,7 +6,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use super::{Config, Mode, Name, Secret, Settings, SubscriptionList, SubscriptionMode, Target};
+use super::{Config, Mode, Name, Settings, SubscriptionList, SubscriptionMode, Target};
 use crate::connect::{Credentials, Transport};
 use crate::defaults;
 use crate::path;
@@ -29,6 +29,8 @@ pub struct ResolvedTarget {
     pub retry_max: Duration,
     /// Never empty, sorted by name.
     pub subscription_lists: Vec<ResolvedSubscriptionList>,
+    /// Settings on which templates disagree, the first one having won.
+    pub conflicts: Vec<ResolveError>,
 }
 
 /// A subscription list of a given target.
@@ -60,7 +62,8 @@ pub enum ResolveError {
         /// The missing name.
         name: Name,
     },
-    /// Two templates disagree, and the target does not settle it.
+    /// Two templates disagree, and the target does not settle it. Refused when
+    /// configured, but not a reason to stop collecting.
     Conflict {
         /// The setting they define differently.
         setting: &'static str,
@@ -69,8 +72,13 @@ pub enum ResolveError {
     },
     /// The address is not a host name or an IP address alone.
     InvalidAddress(String),
-    /// A username without a password, or the reverse.
-    IncompleteCredentials,
+    /// A setting holds a value which cannot work.
+    InvalidSetting {
+        /// The faulty setting.
+        setting: &'static str,
+        /// What is wrong with it.
+        reason: String,
+    },
     /// Credentials would be readable on the network.
     CredentialsInPlaintext,
     /// The target collects nothing.
@@ -98,13 +106,12 @@ impl fmt::Display for ResolveError {
                 f,
                 "templates {first} and {second} set different values of {setting}"
             ),
-            Self::InvalidAddress(address) => {
-                write!(
-                    f,
-                    "{address} is not a host: the port goes in its own setting"
-                )
-            }
-            Self::IncompleteCredentials => f.write_str("username and password go together"),
+            Self::InvalidAddress(address) => write!(
+                f,
+                "{address:?} is not a host name or an IP address (no zone): \
+                 the port goes in its own setting"
+            ),
+            Self::InvalidSetting { setting, reason } => write!(f, "{setting}: {reason}"),
             Self::CredentialsInPlaintext => {
                 f.write_str("credentials are not sent over a plaintext connection")
             }
@@ -126,47 +133,45 @@ struct Layers<'a> {
 }
 
 impl<'a> Layers<'a> {
-    fn new(config: &'a Config, target: &'a Target) -> Result<Self, ResolveError> {
+    /// Unknown templates are reported and left out.
+    fn new(config: &'a Config, target: &'a Target, errors: &mut Vec<ResolveError>) -> Self {
         let templates = target
             .templates
             .iter()
-            .map(|name| {
-                let settings = find(&config.templates, "template", name)?;
-                Ok((name, settings))
+            .filter_map(|name| {
+                let settings = keep(errors, find(&config.templates, "template", name))?;
+                Some((name, settings))
             })
-            .collect::<Result<_, _>>()?;
-        Ok(Self {
+            .collect();
+        Self {
             own: &target.settings,
             templates,
-        })
+        }
     }
 
-    /// The value of a setting: the target's own, else the one its templates
-    /// agree on.
+    /// The value of a setting: the target's own, else the one of its first
+    /// template which has it. Templates disagreeing with it are reported.
     fn value<T: PartialEq + Clone>(
         &self,
         setting: &'static str,
         get: impl Fn(&Settings) -> &Option<T>,
-    ) -> Result<Option<T>, ResolveError> {
+        conflicts: &mut Vec<ResolveError>,
+    ) -> Option<T> {
         if let Some(own) = get(self.own) {
-            return Ok(Some(own.clone()));
+            return Some(own.clone());
         }
-        let mut found: Option<(&Name, &T)> = None;
-        for &(name, settings) in &self.templates {
-            let Some(value) = get(settings) else {
-                continue;
-            };
-            match found {
-                Some((first, other)) if other != value => {
-                    return Err(ResolveError::Conflict {
-                        setting,
-                        templates: [first.clone(), name.clone()],
-                    });
-                }
-                _ => found = Some((name, value)),
-            }
+        let mut set = self
+            .templates
+            .iter()
+            .filter_map(|&(name, settings)| Some((name, get(settings).as_ref()?)));
+        let (first, value) = set.next()?;
+        if let Some((second, _)) = set.find(|&(_, other)| other != value) {
+            conflicts.push(ResolveError::Conflict {
+                setting,
+                templates: [first.clone(), second.clone()],
+            });
         }
-        Ok(found.map(|(_, value)| value.clone()))
+        Some(value.clone())
     }
 
     /// All the names listed by the target and its templates.
@@ -181,58 +186,90 @@ impl<'a> Layers<'a> {
 
 impl Config {
     /// Computes what a target does, or why it cannot be collected.
+    ///
+    /// Templates which disagree do not prevent it: see
+    /// [`ResolvedTarget::conflicts`].
     pub fn resolve(&self, target_name: &str) -> Result<ResolvedTarget, ResolveError> {
-        let target = self
-            .targets
-            .get(target_name)
-            .ok_or_else(|| ResolveError::UnknownTarget(target_name.to_owned()))?;
-        let layers = Layers::new(self, target)?;
+        self.evaluate(target_name).map_err(|errors| {
+            let unknown = || ResolveError::UnknownTarget(target_name.to_owned());
+            errors.into_iter().next().unwrap_or_else(unknown)
+        })
+    }
 
-        let port = layers.value("port", |s| &s.port)?;
-        let transport = layers
-            .value("transport", |s| &s.transport)?
-            .unwrap_or(defaults::TRANSPORT);
-        let username = layers.value("username", |s| &s.username)?;
-        let password = layers.value::<Secret>("password", |s| &s.password)?;
-        let credentials = match (username, password) {
-            (Some(username), Some(password)) => Some(Credentials {
-                username,
-                // A sealed secret never leaves the store.
-                password: password
-                    .expose()
-                    .ok_or(ResolveError::IncompleteCredentials)?
-                    .to_owned(),
-            }),
-            (None, None) => None,
-            _ => return Err(ResolveError::IncompleteCredentials),
+    /// Same as [`Config::resolve`], with everything wrong with the target rather
+    /// than the first problem, so that repairing one does not seem to add another.
+    fn evaluate(&self, target_name: &str) -> Result<ResolvedTarget, Vec<ResolveError>> {
+        let Some(target) = self.targets.get(target_name) else {
+            return Err(vec![ResolveError::UnknownTarget(target_name.to_owned())]);
         };
+        let mut errors = Vec::new();
+        let mut conflicts = Vec::new();
+        let layers = Layers::new(self, target, &mut errors);
+
+        let port = layers.value("port", |s| &s.port, &mut conflicts);
+        let transport = layers
+            .value("transport", |s| &s.transport, &mut conflicts)
+            .unwrap_or(defaults::TRANSPORT);
+        keep(&mut errors, check_transport(&transport));
+        let account = layers.value("credentials", |s| &s.credentials, &mut conflicts);
+        let credentials = account.and_then(|account| {
+            let Some(password) = account.password.expose() else {
+                errors.push(ResolveError::InvalidSetting {
+                    setting: "password",
+                    reason: "it is sealed, give its value".to_owned(),
+                });
+                return None;
+            };
+            Some(Credentials {
+                username: account.username.clone(),
+                password: password.to_owned(),
+            })
+        });
         if credentials.is_some() && matches!(transport, Transport::Plaintext) {
-            return Err(ResolveError::CredentialsInPlaintext);
+            errors.push(ResolveError::CredentialsInPlaintext);
         }
 
         let outputs = layers.union(|s| &s.outputs);
-        let subscription_lists = layers
-            .union(|s| &s.subscription_lists)
-            .into_iter()
-            .map(|name| self.resolve_subscription_list(name, &outputs))
-            .collect::<Result<Vec<_>, _>>()?;
-        if subscription_lists.is_empty() {
-            return Err(ResolveError::NoSubscriptionList);
+        let names = layers.union(|s| &s.subscription_lists);
+        if names.is_empty() {
+            errors.push(ResolveError::NoSubscriptionList);
         }
+        let subscription_lists: Vec<_> = names
+            .into_iter()
+            .filter_map(|name| keep(&mut errors, self.resolve_subscription_list(name, &outputs)))
+            .collect();
 
-        Ok(ResolvedTarget {
-            name: target_name.to_owned(),
-            address: join(&target.address, port.unwrap_or(defaults::PORT))?,
-            transport,
-            credentials,
-            encoding: layers
-                .value("encoding", |s| &s.encoding)?
-                .unwrap_or(defaults::ENCODING),
-            retry_max: layers
-                .value("retry_max", |s| &s.retry_max)?
-                .unwrap_or(defaults::RETRY_MAX),
-            subscription_lists,
-        })
+        if port == Some(0) {
+            errors.push(invalid_port());
+        }
+        let address = keep(
+            &mut errors,
+            join(&target.address, port.unwrap_or(defaults::PORT)),
+        );
+        let encoding = layers
+            .value("encoding", |s| &s.encoding, &mut conflicts)
+            .unwrap_or(defaults::ENCODING);
+        let retry_max = layers
+            .value("retry_max", |s| &s.retry_max, &mut conflicts)
+            .unwrap_or(defaults::RETRY_MAX);
+        keep(&mut errors, check_retry_max(retry_max));
+
+        match address {
+            Some(address) if errors.is_empty() => Ok(ResolvedTarget {
+                name: target_name.to_owned(),
+                address,
+                transport,
+                credentials,
+                encoding,
+                retry_max,
+                subscription_lists,
+                conflicts,
+            }),
+            _ => {
+                errors.append(&mut conflicts);
+                Err(errors)
+            }
+        }
     }
 
     fn resolve_subscription_list(
@@ -241,22 +278,7 @@ impl Config {
         target_outputs: &BTreeSet<Name>,
     ) -> Result<ResolvedSubscriptionList, ResolveError> {
         let subscription_list = find(&self.subscription_lists, "subscription list", &name)?;
-        let invalid = |reason: String| ResolveError::InvalidSubscriptionList {
-            name: name.clone(),
-            reason,
-        };
-
-        if subscription_list.paths.is_empty() {
-            return Err(invalid("no path".to_owned()));
-        }
-        if matches!(
-            subscription_list.mode,
-            Mode::Stream(SubscriptionMode::Sample { sample_interval, .. }) if sample_interval.is_zero()
-        ) {
-            return Err(invalid("the sample interval is zero".to_owned()));
-        }
-
-        let (prefix, paths) = parse_paths(subscription_list).map_err(invalid)?;
+        let (prefix, paths) = check_list(&name, subscription_list)?;
 
         let outputs = if subscription_list.outputs.is_empty() {
             target_outputs.clone()
@@ -281,6 +303,67 @@ impl Config {
     }
 }
 
+/// Records the error of `result`, if any.
+fn keep<T>(errors: &mut Vec<ResolveError>, result: Result<T, ResolveError>) -> Option<T> {
+    result.map_err(|error| errors.push(error)).ok()
+}
+
+/// What a subscription list sends, checked on its own: used or not.
+fn check_list(
+    name: &str,
+    list: &SubscriptionList,
+) -> Result<(Option<Path>, Vec<Path>), ResolveError> {
+    let invalid = |reason: String| ResolveError::InvalidSubscriptionList {
+        name: name.to_owned(),
+        reason,
+    };
+    if list.paths.is_empty() {
+        return Err(invalid("no path".to_owned()));
+    }
+    let ineffective = match list.mode {
+        Mode::Once if list.updates_only => Some("ONCE with updates_only returns no data"),
+        Mode::Stream(SubscriptionMode::Sample {
+            sample_interval, ..
+        }) if sample_interval.is_zero() => Some("the sample interval is zero"),
+        Mode::Stream(SubscriptionMode::Sample {
+            suppress_redundant: false,
+            heartbeat_interval: Some(_),
+            ..
+        }) => Some("a sampled heartbeat_interval needs suppress_redundant"),
+        _ => None,
+    };
+    if let Some(reason) = ineffective {
+        return Err(invalid(reason.to_owned()));
+    }
+    parse_paths(list).map_err(invalid)
+}
+
+fn check_transport(transport: &Transport) -> Result<(), ResolveError> {
+    transport
+        .check()
+        .map_err(|reason| ResolveError::InvalidSetting {
+            setting: "transport",
+            reason,
+        })
+}
+
+fn check_retry_max(retry_max: Duration) -> Result<(), ResolveError> {
+    if retry_max < defaults::RETRY_MAX_FLOOR {
+        return Err(ResolveError::InvalidSetting {
+            setting: "retry_max",
+            reason: format!("at least {:?}", defaults::RETRY_MAX_FLOOR),
+        });
+    }
+    Ok(())
+}
+
+fn invalid_port() -> ResolveError {
+    ResolveError::InvalidSetting {
+        setting: "port",
+        reason: "0 is not a port".to_owned(),
+    }
+}
+
 /// Something which does not work in a configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
@@ -298,47 +381,60 @@ impl fmt::Display for Problem {
 
 impl Config {
     /// Everything wrong: references to objects which do not exist, invalid
-    /// subscription lists, and targets which cannot be collected.
+    /// settings and subscription lists, and targets which cannot be collected.
     ///
     /// Objects nothing uses are checked too.
     pub fn problems(&self) -> Vec<Problem> {
         let mut problems = Vec::new();
-        let mut report = |object: String, result: Result<(), ResolveError>| {
-            if let Err(error) = result {
-                problems.push(Problem { object, error });
-            }
-        };
-        let references = |settings: &Settings| {
-            for name in &settings.subscription_lists {
-                find(&self.subscription_lists, "subscription list", name)?;
-            }
-            for name in &settings.outputs {
-                find(&self.outputs, "output", name)?;
-            }
-            Ok(())
+        let mut report = |object: String, errors: Vec<ResolveError>| {
+            problems.extend(errors.into_iter().map(|error| Problem {
+                object: object.clone(),
+                error,
+            }));
         };
         for (name, template) in &self.templates {
-            report(format!("template {name}"), references(template));
+            report(format!("template {name}"), self.settings_errors(template));
         }
         for (name, list) in &self.subscription_lists {
-            let object = format!("subscription list {name}");
-            let outputs = list
-                .outputs
-                .iter()
-                .try_for_each(|output| find(&self.outputs, "output", output).map(|_| ()));
-            report(object.clone(), outputs);
-            let paths = parse_paths(list).map(|_| ()).map_err(|reason| {
-                ResolveError::InvalidSubscriptionList {
-                    name: name.clone(),
-                    reason,
-                }
-            });
-            report(object, paths);
+            let mut errors = Vec::new();
+            keep(&mut errors, check_list(name, list));
+            for output in &list.outputs {
+                keep(&mut errors, find(&self.outputs, "output", output));
+            }
+            report(format!("subscription list {name}"), errors);
         }
         for name in self.targets.keys() {
-            report(format!("target {name}"), self.resolve(name).map(|_| ()));
+            let errors = match self.evaluate(name) {
+                Ok(resolved) => resolved.conflicts,
+                Err(errors) => errors,
+            };
+            report(format!("target {name}"), errors);
         }
         problems
+    }
+
+    /// What is wrong with settings, whoever ends up using them.
+    fn settings_errors(&self, settings: &Settings) -> Vec<ResolveError> {
+        let mut errors = Vec::new();
+        for name in &settings.subscription_lists {
+            keep(
+                &mut errors,
+                find(&self.subscription_lists, "subscription list", name),
+            );
+        }
+        for name in &settings.outputs {
+            keep(&mut errors, find(&self.outputs, "output", name));
+        }
+        if settings.port == Some(0) {
+            errors.push(invalid_port());
+        }
+        if let Some(transport) = &settings.transport {
+            keep(&mut errors, check_transport(transport));
+        }
+        if let Some(retry_max) = settings.retry_max {
+            keep(&mut errors, check_retry_max(retry_max));
+        }
+        errors
     }
 }
 
@@ -388,12 +484,16 @@ fn join(host: &str, port: u16) -> Result<String, ResolveError> {
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
+    // It ends up in a URL, where characters such as `?` or `@` change the host.
+    let is_name = |host: &str| {
+        !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    };
     match bare.parse::<IpAddr>() {
         Ok(IpAddr::V6(ip)) => Ok(format!("[{ip}]:{port}")),
-        // A colon outside an IPv6 address is most likely a port.
-        _ if !host.is_empty() && !host.contains([':', '/', '[', ']']) => {
-            Ok(format!("{host}:{port}"))
-        }
+        _ if is_name(host) => Ok(format!("{host}:{port}")),
         _ => Err(ResolveError::InvalidAddress(host.to_owned())),
     }
 }
@@ -417,6 +517,13 @@ mod tests {
     #[test]
     fn a_port_in_the_address_is_rejected() {
         for host in ["leaf1:9339", "10.0.0.1:9339", "[2001:db8::1]:9339", ""] {
+            assert!(join(host, 9339).is_err(), "{host} was accepted");
+        }
+    }
+
+    #[test]
+    fn hosts_which_would_change_the_url_are_rejected() {
+        for host in ["leaf1?x", "leaf1#x", "user@evil", "leaf 1", "fe80::1%eth0"] {
             assert!(join(host, 9339).is_err(), "{host} was accepted");
         }
     }

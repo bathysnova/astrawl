@@ -11,7 +11,7 @@ use astrawl::connect::{Credentials, Transport, Verification};
 use astrawl::proto::gnmi::typed_value;
 use support::client::{FAST_SAMPLE, subscription_list, target};
 use support::proxy::Proxy;
-use support::{FakeTarget, USERNAME};
+use support::{FakeTarget, PASSWORD, USERNAME};
 use tokio::sync::mpsc;
 
 struct Retry {
@@ -130,7 +130,8 @@ async fn a_silent_link_is_detected_by_keepalive() {
 
     proxy.freeze();
 
-    collector.next_retry().await;
+    let retry = collector.next_retry().await;
+    assert!(!retry.error.contains("nothing received"), "{}", retry.error);
     collector.wait_for_subscription().await;
 }
 
@@ -212,13 +213,55 @@ async fn a_wrong_password_waits_the_longest_delay() {
         username: USERNAME.to_owned(),
         password: "wrong".to_owned(),
     });
+    target
+        .subscription_lists
+        .push(subscription_list("other", "/other", FAST_SAMPLE));
     let mut collector = start(target, timing());
 
-    let retry = collector.next_retry().await;
+    let first = collector.next_retry().await;
+    let second = collector.next_retry().await;
 
-    assert!(
-        retry.delay >= Duration::from_millis(250),
-        "{:?}",
-        retry.delay
-    );
+    // Far longer than `retry_max`, and only one list tried the password.
+    for retry in [first, second] {
+        assert!(retry.delay > Duration::from_secs(60), "{:?}", retry.delay);
+    }
+    assert_eq!(fake.refused_logins(), 1);
+}
+
+#[tokio::test]
+async fn failures_after_some_data_are_still_backed_off() {
+    let fake = FakeTarget::start().await;
+    let mut collector = start(target(fake.address(), FAST_SAMPLE), timing());
+
+    let mut delays = Vec::new();
+    for _ in 0..4 {
+        collector.wait_for_subscription().await;
+        fake.disconnect();
+        delays.push(collector.next_retry().await.delay);
+    }
+
+    // Each step doubles from 10 ms: no call held long enough to start over.
+    assert!(delays[3] >= Duration::from_millis(40), "{delays:?}");
+}
+
+/// Slow: waits for the handshake timeout.
+#[tokio::test]
+async fn a_stuck_tls_handshake_is_abandoned() {
+    let fake = FakeTarget::start_secure().await;
+    let proxy = Proxy::start_stuck_once(fake.address()).await;
+    let mut target = target(proxy.address(), FAST_SAMPLE);
+    target.transport = Transport::Tls {
+        verification: Verification::Authority(fake.ca_certificate().expect("secure target")),
+        server_name: None,
+        identity: None,
+    };
+    target.credentials = Some(Credentials {
+        username: USERNAME.to_owned(),
+        password: PASSWORD.to_owned(),
+    });
+    let mut collector = start(target, timing());
+
+    let item = tokio::time::timeout(Duration::from_secs(30), collector.notifications.recv()).await;
+
+    assert!(item.expect("still stuck").is_some());
 }

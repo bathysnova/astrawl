@@ -8,7 +8,8 @@ use std::time::Duration;
 /// Parses a duration made of numbers with their unit, such as `30s`, `500ms`
 /// or `1m30s`. The units are `h`, `m`, `s`, `ms`, `us` and `ns`.
 ///
-/// A number without a unit is rejected, as is anything above what 64-bit
+/// Each unit appears once at most, the longest first. A number without a unit is
+/// rejected, as is anything above what 64-bit
 /// nanoseconds hold, about 584 years.
 pub fn parse(text: &str) -> Result<Duration, ParseError> {
     total_nanos(text)
@@ -18,6 +19,7 @@ pub fn parse(text: &str) -> Result<Duration, ParseError> {
 
 fn total_nanos(mut rest: &str) -> Option<u64> {
     let mut total: u64 = 0;
+    let mut previous = u64::MAX;
     loop {
         let (number, tail) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit())?);
         let end = tail.find(|c: char| c.is_ascii_digit());
@@ -31,6 +33,10 @@ fn total_nanos(mut rest: &str) -> Option<u64> {
             "ns" => 1,
             _ => return None,
         };
+        if size >= previous {
+            return None;
+        }
+        previous = size;
         total = total.checked_add(number.parse::<u64>().ok()?.checked_mul(size)?)?;
         if tail.is_empty() {
             return Some(total);
@@ -79,6 +85,8 @@ mod tests {
             "1.5s",
             "10 s",
             "1m30",
+            "30s1m",
+            "1s1s",
             "1d",
             "99999999999999999h",
         ] {

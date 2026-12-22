@@ -8,7 +8,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use astrawl::config::{
-    Config, Mode, Name, Output, Secret, Settings, SubscriptionList, SubscriptionMode, Target,
+    Account, Config, Mode, Name, Output, Secret, Settings, SubscriptionList, SubscriptionMode,
+    Target,
 };
 use astrawl::connect::{ClientIdentity, Transport, Verification};
 use astrawl::proto::gnmi::Encoding;
@@ -22,9 +23,10 @@ fn names(names: &[&str]) -> BTreeSet<Name> {
 
 /// A target using every kind of object, setting and secret.
 fn fill(config: &mut Config) {
+    let pem = rcgen::generate_simple_self_signed(["client".to_owned()]).expect("certificate");
     let identity = ClientIdentity {
-        certificate: "certificate".to_owned(),
-        key: Secret::new("secret-client-key"),
+        certificate: pem.cert.pem(),
+        key: Secret::new(pem.signing_key.serialize_pem()),
     };
     config.outputs.insert("stdout".to_owned(), Output::Stdout);
     config.subscription_lists.insert(
@@ -46,12 +48,14 @@ fn fill(config: &mut Config) {
         "lab".to_owned(),
         Settings {
             transport: Some(Transport::Tls {
-                verification: Verification::Authority("authority".to_owned()),
+                verification: Verification::Authority(pem.cert.pem()),
                 server_name: None,
                 identity: Some(identity),
             }),
-            username: Some("admin".to_owned()),
-            password: Some(Secret::new("secret-password")),
+            credentials: Some(Account {
+                username: "admin".to_owned(),
+                password: Secret::new("secret-password"),
+            }),
             encoding: Some(Encoding::JsonIetf),
             retry_max: Some(Duration::from_secs(30)),
             outputs: names(&["stdout"]),
@@ -100,7 +104,7 @@ fn secrets_are_never_written_in_clear() {
 
     assert!(saved.contains("sealed"));
     assert!(!saved.contains("secret-password"));
-    assert!(!saved.contains("secret-client-key"));
+    assert!(!saved.contains("PRIVATE KEY"));
     let secret = Secret::new("secret-password");
     assert!(serde_json::to_string(&secret).is_err());
 }
@@ -281,4 +285,115 @@ fn an_empty_change_writes_nothing() {
     store.update(|_| {}).unwrap();
 
     assert!(!directory.0.join("config.json").exists());
+}
+
+#[test]
+fn a_secret_moved_elsewhere_does_not_open() {
+    let directory = Directory::new();
+    filled(&directory);
+    let mut saved: Value = serde_json::from_str(&directory.saved()).unwrap();
+    let account = saved["templates"]["lab"]["value"]["credentials"].clone();
+    saved["targets"]["leaf"]["value"]["credentials"] = account;
+    fs::write(directory.0.join("config.json"), saved.to_string()).unwrap();
+
+    let result = Store::open(&directory.0, None);
+
+    assert!(matches!(result, Err(StoreError::WrongKey)));
+}
+
+#[test]
+fn settings_which_cannot_work_are_refused() {
+    let directory = Directory::new();
+    let mut store = filled(&directory);
+    let authority = |pem: &str| Transport::Tls {
+        verification: Verification::Authority(pem.to_owned()),
+        server_name: None,
+        identity: None,
+    };
+    let template = |change: fn(&mut Settings)| {
+        move |config: &mut Config| {
+            let mut settings = Settings::default();
+            change(&mut settings);
+            config.templates.insert("unused".to_owned(), settings);
+        }
+    };
+
+    for transport in [authority(""), authority("garbage")] {
+        let result = store.update(|config| {
+            config.templates.get_mut("lab").unwrap().transport = Some(transport);
+        });
+        assert!(matches!(result, Err(StoreError::Invalid(_))));
+    }
+    for change in [
+        |s: &mut Settings| s.retry_max = Some(Duration::ZERO),
+        |s: &mut Settings| s.port = Some(0),
+    ] {
+        let result = store.update(template(change));
+        assert!(matches!(result, Err(StoreError::Invalid(_))));
+    }
+    let result = store.update(|config| {
+        let mut list = config.subscription_lists["system"].clone();
+        list.paths.clear();
+        config.subscription_lists.insert("unused".to_owned(), list);
+    });
+    assert!(matches!(result, Err(StoreError::Invalid(_))));
+    let result = store.update(|config| {
+        config.outputs.insert("..".to_owned(), Output::Stdout);
+    });
+    assert!(matches!(result, Err(StoreError::InvalidName(_))));
+}
+
+#[test]
+fn a_broken_target_can_be_repaired_but_not_broken_further() {
+    let directory = Directory::new();
+    filled(&directory);
+    // As concurrent changes on two nodes could leave it: two things wrong.
+    let mut saved: Value = serde_json::from_str(&directory.saved()).unwrap();
+    let target = &mut saved["targets"]["leaf"]["value"];
+    target["address"] = "leaf.example:1".into();
+    target["port"] = 0.into();
+    target["templates"] = serde_json::json!([]);
+    fs::write(directory.0.join("config.json"), saved.to_string()).unwrap();
+    let mut store = directory.open();
+
+    let result = store.update(|config| {
+        let settings = &mut config.targets.get_mut("leaf").unwrap().settings;
+        settings.subscription_lists.clear();
+    });
+    assert!(matches!(result, Err(StoreError::Invalid(_))));
+
+    store
+        .update(|config| config.targets.get_mut("leaf").unwrap().settings.port = None)
+        .expect("repairing one problem");
+}
+
+#[test]
+fn a_secret_written_by_hand_is_refused() {
+    let directory = Directory::new();
+    filled(&directory);
+    let mut saved: Value = serde_json::from_str(&directory.saved()).unwrap();
+    saved["templates"]["lab"]["value"]["credentials"]["password"] = "typed".into();
+    fs::write(directory.0.join("config.json"), saved.to_string()).unwrap();
+
+    let result = Store::open(&directory.0, None);
+
+    assert!(matches!(result, Err(StoreError::Corrupted(..))));
+}
+
+#[test]
+fn disagreeing_templates_cannot_be_written() {
+    let directory = Directory::new();
+    let mut store = filled(&directory);
+
+    let result = store.update(|config| {
+        let other = Settings {
+            encoding: Some(Encoding::Proto),
+            ..Default::default()
+        };
+        config.templates.insert("other".to_owned(), other);
+        let target = config.targets.get_mut("leaf").unwrap();
+        target.templates.push("other".to_owned());
+    });
+
+    assert!(matches!(result, Err(StoreError::Invalid(_))));
 }

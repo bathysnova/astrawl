@@ -9,6 +9,7 @@ pub mod node;
 pub mod proxy;
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -44,6 +45,7 @@ pub struct FakeTarget {
     muted: watch::Sender<bool>,
     changes: watch::Sender<()>,
     requests: Requests,
+    refused: Refused,
     server: JoinHandle<()>,
     ca_certificate: Option<String>,
     /// Certificate and key signed by the authority of a secure target.
@@ -108,11 +110,13 @@ impl FakeTarget {
         let (muted, _) = watch::channel(false);
         let (changes, _) = watch::channel(());
         let requests = Requests::default();
+        let refused = Refused::default();
         let service = GNmiServer::new(Service {
             cut: cut.clone(),
             muted: muted.clone(),
             changes: changes.clone(),
             requests: requests.clone(),
+            refused: refused.clone(),
             require_credentials,
         });
         let server = tokio::spawn(async move {
@@ -128,6 +132,7 @@ impl FakeTarget {
             muted,
             changes,
             requests,
+            refused,
             server,
             ca_certificate,
             client_identity,
@@ -152,6 +157,11 @@ impl FakeTarget {
     /// The subscription lists received so far.
     pub fn requests(&self) -> Vec<SubscriptionList> {
         self.requests.lock().unwrap().clone()
+    }
+
+    /// How many calls were refused for their credentials.
+    pub fn refused_logins(&self) -> usize {
+        self.refused.load(Ordering::SeqCst)
     }
 
     /// Makes every `ON_CHANGE` subscription send its next sample.
@@ -183,10 +193,12 @@ struct Service {
     muted: watch::Sender<bool>,
     changes: watch::Sender<()>,
     requests: Requests,
+    refused: Refused,
     require_credentials: bool,
 }
 
 type Requests = Arc<Mutex<Vec<SubscriptionList>>>;
+type Refused = Arc<AtomicUsize>;
 
 type Responses = mpsc::Sender<Result<SubscribeResponse, Status>>;
 
@@ -221,6 +233,7 @@ impl GNmi for Service {
         if self.require_credentials
             && (sent("username") != Some(USERNAME) || sent("password") != Some(PASSWORD))
         {
+            self.refused.fetch_add(1, Ordering::SeqCst);
             return Err(Status::unauthenticated("wrong username or password"));
         }
         // Subscribe before answering, so that a later `disconnect` is not missed.

@@ -1,7 +1,8 @@
 //! Keeps the running collections in line with the configuration.
 //!
 //! A change only restarts what it affects: a subscription list whose request
-//! changed, or a whole target whose connection did.
+//! changed, or a whole target whose connection did. A target is also restarted
+//! when its remaining lists call for less frequent pings.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -10,10 +11,9 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tonic::transport::Channel;
 
-use crate::collect::{Call, Connection, OnRetry, TargetNotification, Timing};
-use crate::config::{Config, Name, ResolvedSubscriptionList, ResolvedTarget};
+use crate::collect::{Call, Connection, Login, OnRetry, Session, TargetNotification, Timing};
+use crate::config::{Config, Name, ResolveError, ResolvedSubscriptionList, ResolvedTarget};
 use crate::connect::channel;
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -28,6 +28,8 @@ pub struct Changes {
     pub stopped: Vec<(Name, Name)>,
     /// Targets which cannot be collected as configured, and why.
     pub invalid: BTreeMap<Name, BoxError>,
+    /// Targets collected although their templates disagree.
+    pub conflicts: BTreeMap<Name, Vec<ResolveError>>,
 }
 
 /// Collects every target of the last configuration applied. Dropping it stops
@@ -40,9 +42,9 @@ pub struct Collector {
 }
 
 struct Target {
-    connection: Arc<Connection>,
+    session: Session,
+    retry_max: watch::Sender<Duration>,
     ping_interval: Duration,
-    channel: Channel,
     lists: BTreeMap<Name, List>,
 }
 
@@ -100,6 +102,11 @@ impl Collector {
                     continue;
                 }
             };
+            if !resolved.conflicts.is_empty() {
+                changes
+                    .conflicts
+                    .insert(name.clone(), resolved.conflicts.clone());
+            }
             match self.reconcile(resolved, running, &mut changes) {
                 Ok(target) => {
                     self.targets.insert(name.clone(), target);
@@ -126,10 +133,12 @@ impl Collector {
         let name = &resolved.name;
 
         let mut target = match running {
-            // Pinging less often than needed is harmless, whereas servers close
-            // connections which ping more often than they send data.
+            // Pinging less often than needed only delays the detection of a dead
+            // link, whereas servers close connections which ping too often. It is
+            // not worth cutting the streams for, even if the delay then depends
+            // on the order of the changes.
             Some(running)
-                if *running.connection == connection
+                if *running.session.connection == connection
                     && running.ping_interval >= keepalive.interval =>
             {
                 running
@@ -138,14 +147,22 @@ impl Collector {
                 if let Some(outdated) = outdated {
                     changes.stop(name, outdated.lists);
                 }
+                let (retry_max, longest) = watch::channel(resolved.retry_max);
                 Target {
-                    channel: channel(&resolved.address, &resolved.transport, keepalive)?,
-                    connection: Arc::new(connection),
+                    session: Session {
+                        channel: channel(&resolved.address, &resolved.transport, keepalive)?,
+                        connection: Arc::new(connection),
+                        login: Login::default(),
+                        retry_max: longest,
+                    },
+                    retry_max,
                     ping_interval: keepalive.interval,
                     lists: BTreeMap::new(),
                 }
             }
         };
+
+        target.retry_max.send_replace(resolved.retry_max);
 
         let mut previous = std::mem::take(&mut target.lists);
         for wanted in resolved.subscription_lists {
@@ -171,8 +188,7 @@ impl Collector {
 
     fn start(&self, target: &Target, list: ResolvedSubscriptionList) -> List {
         let (call, outputs) = Call::new(
-            target.channel.clone(),
-            target.connection.clone(),
+            target.session.clone(),
             list.clone(),
             self.timing.clone(),
             self.notifications.clone(),

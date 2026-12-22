@@ -27,8 +27,7 @@ async fn configure(node: &TestNode, fake: &FakeTarget) {
     created(node, "/v1/subscription-lists/system", list).await;
     let template = json!({
         "transport": {"tls": {"verification": "disabled"}},
-        "username": USERNAME,
-        "password": PASSWORD,
+        "credentials": {"username": USERNAME, "password": PASSWORD},
         "outputs": ["out"],
     });
     created(node, "/v1/templates/lab", template).await;
@@ -127,7 +126,7 @@ async fn secrets_are_not_returned_and_survive_being_sent_back() {
         assert!(!body.to_string().contains(PASSWORD), "{path}: {body}");
     }
     let (_, mut template) = node.get("/v1/templates/lab").await;
-    assert_eq!(template["password"], json!({"sealed": ""}));
+    assert_eq!(template["credentials"]["password"], json!({"sealed": ""}));
 
     // Changes something else, sending the redacted password back.
     template["retry_max"] = json!("1s");
@@ -145,7 +144,7 @@ async fn a_redacted_secret_cannot_create_an_object() {
     let directory = Directory::new();
     let node = TestNode::start(&directory.0).await;
 
-    let template = json!({"password": {"sealed": ""}});
+    let template = json!({"credentials": {"username": "admin", "password": {"sealed": ""}}});
     let (status, _) = node.put("/v1/templates/new", template).await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -170,6 +169,11 @@ async fn mistakes_are_refused_and_change_nothing() {
             json!({"address": "spine", "pasword": "x"}),
         ),
         ("/v1/templates/other", json!({"usernme": "x"})),
+        // Half an account.
+        (
+            "/v1/templates/other",
+            json!({"credentials": {"username": "x"}}),
+        ),
         (
             "/v1/subscription-lists/other",
             json!({"paths": ["/a"], "mode": "ONCE", "update_only": true}),
@@ -209,7 +213,7 @@ async fn the_status_tells_why_a_collection_fails() {
     configure(&node, &fake).await;
 
     let (_, mut template) = node.get("/v1/templates/lab").await;
-    template["password"] = json!("wrong");
+    template["credentials"]["password"] = json!("wrong");
     created(&node, "/v1/templates/lab", template).await;
 
     let failed = |s: &Value| s["targets"]["leaf"]["system"]["error"].is_string();

@@ -46,6 +46,7 @@ pub fn target(address: String, mode: Mode) -> ResolvedTarget {
         encoding: Encoding::Proto,
         retry_max: Duration::from_millis(500),
         subscription_lists: vec![subscription_list("system", "/system", mode)],
+        conflicts: Vec::new(),
     }
 }
 

@@ -3,18 +3,20 @@
 
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use astrawl::collect::{OnRetry, Timing, attempt_target, collect_target, describe};
-use astrawl::config::{Mode, ResolvedSubscriptionList, ResolvedTarget, Secret, SubscriptionMode};
-use astrawl::connect::{ClientIdentity, Credentials, Transport, Verification};
+use astrawl::config::{
+    Account, Config, Mode, Output, Secret, Settings, SubscriptionList, SubscriptionMode, Target,
+};
+use astrawl::connect::{ClientIdentity, Transport, Verification};
 use astrawl::defaults;
 use astrawl::duration;
 use astrawl::output;
-use astrawl::path;
-use astrawl::proto::gnmi::{Encoding, Path};
+use astrawl::proto::gnmi::Encoding;
 use clap::ValueEnum;
 use tokio::sync::mpsc;
 
@@ -34,8 +36,8 @@ pub(crate) struct Args {
     paths: Vec<String>,
 
     /// Schema origin of the paths, such as openconfig
-    #[arg(long, default_value = "")]
-    origin: String,
+    #[arg(long)]
+    origin: Option<String>,
 
     /// Encoding asked from the target [default: proto]
     #[arg(long, value_enum)]
@@ -136,28 +138,7 @@ impl From<EncodingArg> for Encoding {
 }
 
 pub(crate) async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // With a prefix, the origin belongs to it.
-    let (prefix_origin, path_origin) = match args.prefix {
-        Some(_) => (args.origin.as_str(), ""),
-        None => ("", args.origin.as_str()),
-    };
-    let parse = |text: &String, origin: &str| {
-        Ok::<_, path::ParseError>(Path {
-            origin: origin.to_owned(),
-            elem: path::parse(text)?,
-            ..Default::default()
-        })
-    };
-    let prefix = args
-        .prefix
-        .as_ref()
-        .map(|p| parse(p, prefix_origin))
-        .transpose()?;
-    let paths = args
-        .paths
-        .iter()
-        .map(|p| parse(p, path_origin))
-        .collect::<Result<_, _>>()?;
+    let (host, port) = split_address(&args.address)?;
     let heartbeat_interval = args.heartbeat_interval;
     let once = matches!(args.mode, ModeArg::Once);
     let subscription_mode = args
@@ -176,6 +157,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> 
             !sampled && args.sample_interval.is_some(),
         ),
         ("--suppress-redundant", !sampled && args.suppress_redundant),
+        ("--updates-only", once && args.updates_only),
         (
             "--heartbeat-interval",
             !(on_change || sampled && args.suppress_redundant) && heartbeat_interval.is_some(),
@@ -201,14 +183,14 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> 
     } else {
         let verification = match args.tls_ca {
             _ if args.tls_skip_verify => Verification::Disabled,
-            Some(path) => Verification::Authority(std::fs::read_to_string(path)?),
+            Some(path) => Verification::Authority(read(&path)?),
             None => Verification::SystemRoots,
         };
         // clap guarantees that both or none are given.
         let identity = match (args.tls_cert, args.tls_key) {
             (Some(certificate), Some(key)) => Some(ClientIdentity {
-                certificate: std::fs::read_to_string(certificate)?,
-                key: Secret::new(std::fs::read_to_string(key)?),
+                certificate: read(&certificate)?,
+                key: Secret::new(read(&key)?),
             }),
             _ => None,
         };
@@ -218,30 +200,49 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> 
             identity,
         }
     };
-    let credentials = args
+    let password = args
         .username
-        .map(|username| {
+        .as_ref()
+        .map(|_| {
             std::env::var(PASSWORD_VARIABLE)
-                .map(|password| Credentials { username, password })
+                .map(Secret::new)
                 .map_err(|e| format!("{PASSWORD_VARIABLE}: {e}"))
         })
         .transpose()?;
-    let target = Arc::new(ResolvedTarget {
-        name: args.address.clone(),
-        address: args.address,
-        transport,
-        credentials,
-        encoding: args.encoding.map_or(defaults::ENCODING, Encoding::from),
-        retry_max: defaults::RETRY_MAX,
-        subscription_lists: vec![ResolvedSubscriptionList {
-            name: "cli".to_owned(),
-            prefix,
-            paths,
-            mode,
-            updates_only: args.updates_only,
-            outputs: BTreeSet::new(),
-        }],
-    });
+    // Resolved like a saved target, to be checked and built the same way.
+    let name = args.address.clone();
+    let settings = Settings {
+        port: Some(port),
+        transport: Some(transport),
+        credentials: args
+            .username
+            .zip(password)
+            .map(|(username, password)| Account { username, password }),
+        encoding: args.encoding.map(Encoding::from),
+        subscription_lists: BTreeSet::from(["cli".to_owned()]),
+        outputs: BTreeSet::from(["stdout".to_owned()]),
+        ..Default::default()
+    };
+    let list = SubscriptionList {
+        paths: args.paths,
+        origin: args.origin,
+        prefix: args.prefix,
+        mode,
+        updates_only: args.updates_only,
+        outputs: BTreeSet::new(),
+    };
+    let target = Target {
+        address: host.to_owned(),
+        templates: Vec::new(),
+        settings,
+    };
+    let config = Config {
+        targets: [(name.clone(), target)].into(),
+        subscription_lists: [("cli".to_owned(), list)].into(),
+        outputs: [("stdout".to_owned(), Output::Stdout)].into(),
+        ..Default::default()
+    };
+    let target = Arc::new(config.resolve(&name)?);
 
     let (samples, mut received) = mpsc::channel(64);
     let collection = tokio::spawn(async move {
@@ -257,10 +258,27 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> 
         });
         collect_target(target, Timing::default(), samples, on_retry).await
     });
-    let mut out = std::io::stdout();
+    let mut out = io::stdout();
     // Ends when the collection drops its side of the channel.
     while let Some(sample) = received.recv().await {
-        output::write_json(&mut out, &sample)?;
+        match output::write_json(&mut out, &sample) {
+            // The reader, such as `head`, has all it wanted.
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+            written => written?,
+        }
     }
     collection.await?
+}
+
+/// Splits `host:port`. The port is required, and IPv6 addresses are bracketed.
+fn split_address(address: &str) -> Result<(&str, u16), String> {
+    address
+        .rsplit_once(':')
+        .filter(|(host, _)| !host.contains(':') || host.ends_with(']'))
+        .and_then(|(host, port)| Some((host, port.parse().ok()?)))
+        .ok_or_else(|| format!("--address {address}: expected host:port"))
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }

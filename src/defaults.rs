@@ -1,4 +1,4 @@
-//! Every value used when the configuration does not say otherwise.
+//! The values the binary chooses on its own.
 //!
 //! They are part of the binary and not of each node's options, so that all the
 //! nodes of a cluster behave the same.
@@ -36,7 +36,8 @@ pub const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Time between two HTTP/2 pings when the target may stay quiet: common gRPC
-/// servers close connections which ping more often without receiving data.
+/// servers close connections which ping repeatedly while they have nothing to
+/// send.
 pub const QUIET_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(310);
 
 /// Time a ping may stay unanswered before the link is declared dead.
@@ -56,6 +57,17 @@ pub const STALL_INTERVALS: u32 = 3;
 
 /// Shortest period the stall detection is computed from.
 pub const STALL_MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Time allowed between two messages until the target has sent its whole state.
+/// It does not depend on how often the data is sampled afterwards.
+pub const INITIAL_STATE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Time before trying again credentials a target refused. Long, as a few
+/// failures in a row lock accounts on many devices.
+pub const AUTH_RETRY: Duration = Duration::from_secs(300);
+
+/// Smallest `retry_max` a configuration may set.
+pub const RETRY_MAX_FLOOR: Duration = Duration::from_secs(1);
 
 /// First delay before reconnecting.
 pub const RETRY_MIN: Duration = Duration::from_millis(100);

@@ -238,11 +238,24 @@ async fn a_new_connection_setting_restarts_the_whole_target() {
     .await;
     running.calls(2).await;
 
-    settings(&mut running.config).retry_max = Some(Duration::from_secs(1));
+    // Another name for the same host.
+    running.config.targets.get_mut("leaf").unwrap().address = "localhost".to_owned();
     let both = ["interfaces", "system"];
     assert_changes(&running.apply(), &both, &both);
 
     assert_eq!(running.calls(4).await, 4);
+}
+
+#[tokio::test]
+async fn a_new_retry_max_interrupts_nothing() {
+    let mut running = start(|_| {}).await;
+    running.expect_data("system", &["stdout"]).await;
+
+    settings(&mut running.config).retry_max = Some(Duration::from_secs(1));
+
+    assert_changes(&running.apply(), &[], &[]);
+    running.expect_data("system", &["stdout"]).await;
+    assert_eq!(running.calls(1).await, 1);
 }
 
 #[tokio::test]

@@ -2,8 +2,8 @@
 
 A clustered gNMI collector written in Rust.
 
-> **Status: alpha, not functional yet.** The design is being laid out and
-> nothing below is implemented.
+> **Status: alpha, under construction.** A single node collects from its targets
+> and is configured through its REST API. The cluster does not exist yet.
 
 ## Goals
 

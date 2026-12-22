@@ -49,15 +49,16 @@ impl Key {
         Self::new(&bytes)
     }
 
-    /// Encrypts a secret in clear.
-    pub(super) fn seal(&self, secret: &mut Secret) -> Result<(), StoreError> {
+    /// Encrypts a secret in clear. `place` names where it is kept: it opens
+    /// nowhere else, so that it cannot be moved to another target.
+    pub(super) fn seal(&self, place: &str, secret: &mut Secret) -> Result<(), StoreError> {
         let Some(clear) = secret.expose() else {
             return Ok(());
         };
         let mut data = clear.as_bytes().to_vec();
         let nonce = self
             .0
-            .seal_in_place_append_tag(Aad::empty(), &mut data)
+            .seal_in_place_append_tag(Aad::from(place.as_bytes()), &mut data)
             .map_err(|_| StoreError::Encryption)?;
         let mut sealed = nonce.as_ref().to_vec();
         sealed.extend(data);
@@ -65,8 +66,8 @@ impl Key {
         Ok(())
     }
 
-    /// Decrypts a sealed secret.
-    pub(super) fn open(&self, secret: &mut Secret) -> Result<(), StoreError> {
+    /// Decrypts a secret sealed for `place`.
+    pub(super) fn open(&self, place: &str, secret: &mut Secret) -> Result<(), StoreError> {
         let Some(sealed) = secret.sealed() else {
             return Ok(());
         };
@@ -78,7 +79,7 @@ impl Key {
         let nonce = Nonce::try_assume_unique_for_key(&data).map_err(|_| StoreError::WrongKey)?;
         let clear = self
             .0
-            .open_in_place(nonce, Aad::empty(), &mut encrypted)
+            .open_in_place(nonce, Aad::from(place.as_bytes()), &mut encrypted)
             .map_err(|_| StoreError::WrongKey)?;
         let clear = std::str::from_utf8(clear).map_err(|_| StoreError::WrongKey)?;
         *secret = Secret::new(clear);

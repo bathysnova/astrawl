@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use astrawl::config::{
-    Config, Mode, Name, Output, ResolveError, Secret, Settings, SubscriptionList, SubscriptionMode,
-    Target,
+    Account, Config, Mode, Name, Output, ResolveError, Secret, Settings, SubscriptionList,
+    SubscriptionMode, Target,
 };
 use astrawl::connect::Transport;
 use astrawl::path;
@@ -30,12 +30,18 @@ fn subscription_list(outputs: &[&str]) -> SubscriptionList {
     }
 }
 
+fn account(username: &str, password: &str) -> Account {
+    Account {
+        username: username.to_owned(),
+        password: Secret::new(password),
+    }
+}
+
 /// A target `leaf` inheriting from the templates `access` and `collect`.
 fn config() -> Config {
     let access = Settings {
         port: Some(57400),
-        username: Some("admin".to_owned()),
-        password: Some(Secret::new("template-password")),
+        credentials: Some(account("admin", "template-password")),
         ..Default::default()
     };
     let collect = Settings {
@@ -119,16 +125,23 @@ fn templates_must_agree_unless_the_target_decides() {
     template(&mut config, "access").encoding = Some(Encoding::Proto);
     template(&mut config, "collect").encoding = Some(Encoding::JsonIetf);
 
-    assert_eq!(
-        config.resolve("leaf").unwrap_err(),
-        ResolveError::Conflict {
-            setting: "encoding",
-            templates: ["access".to_owned(), "collect".to_owned()],
-        }
-    );
+    // Reported, so that writing it is refused, but the first template wins.
+    let conflict = ResolveError::Conflict {
+        setting: "encoding",
+        templates: ["access".to_owned(), "collect".to_owned()],
+    };
+    let resolved = config.resolve("leaf").unwrap();
+    assert_eq!(resolved.encoding, Encoding::Proto);
+    assert_eq!(resolved.conflicts, std::slice::from_ref(&conflict));
+    assert!(config.problems().iter().any(|p| p.error == conflict));
+
+    target(&mut config).templates.reverse();
+    assert_eq!(config.resolve("leaf").unwrap().encoding, Encoding::JsonIetf);
 
     target(&mut config).settings.encoding = Some(Encoding::Json);
-    assert_eq!(config.resolve("leaf").unwrap().encoding, Encoding::Json);
+    let resolved = config.resolve("leaf").unwrap();
+    assert_eq!(resolved.encoding, Encoding::Json);
+    assert!(resolved.conflicts.is_empty());
 }
 
 #[test]
@@ -142,10 +155,11 @@ fn templates_setting_the_same_value_do_not_conflict() {
 #[test]
 fn the_target_overrides_its_templates() {
     let mut config = config();
-    target(&mut config).settings.password = Some(Secret::new("own-password"));
+    target(&mut config).settings.credentials = Some(account("own", "own-password"));
 
     let credentials = config.resolve("leaf").unwrap().credentials.unwrap();
 
+    assert_eq!(credentials.username, "own");
     assert_eq!(credentials.password, "own-password");
 }
 
@@ -201,14 +215,7 @@ fn a_target_must_collect_something() {
 }
 
 #[test]
-fn credentials_are_complete_and_never_in_plaintext() {
-    let mut incomplete = config();
-    template(&mut incomplete, "access").password = None;
-    assert_eq!(
-        incomplete.resolve("leaf").unwrap_err(),
-        ResolveError::IncompleteCredentials
-    );
-
+fn credentials_are_never_sent_in_plaintext() {
     let mut plaintext = config();
     target(&mut plaintext).settings.transport = Some(Transport::Plaintext);
     assert_eq!(
@@ -255,4 +262,20 @@ fn secrets_are_not_printed() {
     let printed = format!("{:?}", config());
 
     assert!(!printed.contains("template-password"), "{printed}");
+}
+
+#[test]
+fn what_has_a_default_can_be_left_out() {
+    let settings: Settings = serde_json::from_str(r#"{"transport": {"tls": {}}}"#).unwrap();
+    assert_eq!(settings.transport, Some(astrawl::defaults::TRANSPORT));
+
+    let mode: Mode = serde_json::from_str(r#"{"STREAM": {"SAMPLE": {}}}"#).unwrap();
+    assert_eq!(
+        mode,
+        Mode::Stream(SubscriptionMode::Sample {
+            sample_interval: Duration::from_secs(10),
+            suppress_redundant: false,
+            heartbeat_interval: None,
+        })
+    );
 }

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize, Serializer, de, ser};
 use serde_json::{Map, Value};
 
 use crate::connect::{ClientIdentity, Transport};
+use crate::defaults;
 use crate::proto::gnmi::Encoding;
 
 pub use resolve::{Problem, ResolveError, ResolvedSubscriptionList, ResolvedTarget};
@@ -38,6 +39,8 @@ pub struct Config {
 /// `Settings`.
 ///
 /// Unset values are inherited. Lists add up, without duplicates.
+///
+/// [`Account`] and [`Transport`] are each inherited as one value.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -47,12 +50,10 @@ pub struct Settings {
     /// Inherited as a whole: mixing parts of two TLS setups makes no sense.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<Transport>,
-    /// Account on the target.
+    /// Inherited as a whole, so that the username of one account never goes
+    /// with the password of another.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub username: Option<String>,
-    /// Secret of the account.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub password: Option<Secret>,
+    pub credentials: Option<Account>,
     /// Encoding asked from the target.
     #[serde(
         with = "serial::optional_encoding",
@@ -74,15 +75,19 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Every secret held, to seal or open them.
-    pub(crate) fn secrets_mut(&mut self) -> impl Iterator<Item = &mut Secret> {
-        let key = identity_mut(&mut self.transport).map(|identity| &mut identity.key);
-        self.password.iter_mut().chain(key)
+    /// Every secret held with the field it is in, to seal or open them.
+    pub(crate) fn secrets_mut(&mut self) -> impl Iterator<Item = (&'static str, &mut Secret)> {
+        let key =
+            identity_mut(&mut self.transport).map(|identity| ("client_key", &mut identity.key));
+        self.credentials
+            .iter_mut()
+            .map(|account| ("password", &mut account.password))
+            .chain(key)
     }
 
     /// Hides every secret, before showing the settings to someone.
     pub(crate) fn redact(&mut self) {
-        for secret in self.secrets_mut() {
+        for (_, secret) in self.secrets_mut() {
             *secret = Secret::redacted();
         }
     }
@@ -91,8 +96,12 @@ impl Settings {
     /// so that what was shown can be sent back without knowing them.
     pub(crate) fn restore_secrets(&mut self, old: &Settings) {
         let redacted = Secret::redacted();
-        if self.password.as_ref() == Some(&redacted) && old.password.is_some() {
-            self.password.clone_from(&old.password);
+        // Only for the same account: another one needs its own password.
+        if let (Some(new), Some(old)) = (&mut self.credentials, &old.credentials)
+            && new.password == redacted
+            && new.username == old.username
+        {
+            new.password.clone_from(&old.password);
         }
         if let (Some(new), Some(old)) =
             (identity_mut(&mut self.transport), identity(&old.transport))
@@ -117,13 +126,24 @@ fn identity_mut(transport: &mut Option<Transport>) -> Option<&mut ClientIdentity
     }
 }
 
+/// An account on a target.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Account {
+    /// Sent with each call.
+    pub username: String,
+    /// Sent with each call, and never shown back.
+    pub password: Secret,
+}
+
 /// A device to collect from.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Map<String, Value>")]
 pub struct Target {
     /// Host name or IP address, without a port. It cannot be inherited.
     pub address: String,
-    /// Templates to inherit from. Their order does not matter.
+    /// Templates to inherit from. Should two of them disagree, which only
+    /// concurrent changes can cause, the first one wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub templates: Vec<Name>,
     /// Settings of this target, which take precedence over the templates.
@@ -201,7 +221,7 @@ pub enum SubscriptionMode {
     /// `SAMPLE`: periodically.
     Sample {
         /// Time between two samples.
-        #[serde(with = "serial::duration")]
+        #[serde(default = "default_sample_interval", with = "serial::duration")]
         sample_interval: Duration,
         /// Skip values which did not change since the previous sample.
         #[serde(default)]
@@ -211,6 +231,10 @@ pub enum SubscriptionMode {
         #[serde(default, with = "serial::optional_duration")]
         heartbeat_interval: Option<Duration>,
     },
+}
+
+fn default_sample_interval() -> Duration {
+    defaults::SAMPLE_INTERVAL
 }
 
 /// A destination of the collected data.

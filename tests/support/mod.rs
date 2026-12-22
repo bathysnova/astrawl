@@ -133,14 +133,13 @@ impl FakeTarget {
     }
 
     /// The PEM authority to trust, for a secure target.
-    pub fn ca_certificate(&self) -> Option<Vec<u8>> {
-        self.ca_certificate.clone().map(String::into_bytes)
+    pub fn ca_certificate(&self) -> Option<String> {
+        self.ca_certificate.clone()
     }
 
     /// A PEM certificate and key accepted by a secure target.
-    pub fn client_identity(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        let (certificate, key) = self.client_identity.clone()?;
-        Some((certificate.into_bytes(), key.into_bytes()))
+    pub fn client_identity(&self) -> Option<(String, String)> {
+        self.client_identity.clone()
     }
 
     /// The `host:port` a client connects to.

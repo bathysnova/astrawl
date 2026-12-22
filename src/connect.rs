@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -24,12 +25,14 @@ use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Uri};
 use tower::service_fn;
 
+use crate::config::Secret;
 use crate::defaults;
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
 /// Protection of the connection to a target.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Transport {
     /// TLS.
     Tls {
@@ -46,30 +49,35 @@ pub enum Transport {
 }
 
 /// How the certificate of a target is checked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Verification {
     /// Against the authorities trusted by the system.
     SystemRoots,
     /// Against these PEM authorities *instead of* the system ones.
-    Authority(Vec<u8>),
+    Authority(String),
     /// Not at all: the traffic is encrypted, but anyone able to intercept it
     /// can pose as the target and read the credentials.
     Disabled,
 }
 
 /// A PEM certificate chain and its private key.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientIdentity {
     /// Certificate chain, leaf first.
-    pub certificate: Vec<u8>,
-    /// Private key, never printed by the `Debug` implementation.
-    pub key: Vec<u8>,
+    pub certificate: String,
+    /// Private key.
+    pub key: Secret,
 }
 
 impl fmt::Debug for ClientIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientIdentity").finish_non_exhaustive()
     }
+}
+
+fn clear_key(identity: &ClientIdentity) -> Result<&str, BoxError> {
+    Ok(identity.key.expose().ok_or("the client key is sealed")?)
 }
 
 /// Username and password, sent as gRPC metadata with each call.
@@ -149,7 +157,8 @@ pub(crate) fn channel(
         tls = tls.domain_name(name);
     }
     if let Some(identity) = identity {
-        tls = tls.identity(Identity::from_pem(&identity.certificate, &identity.key));
+        let key = clear_key(identity)?;
+        tls = tls.identity(Identity::from_pem(&identity.certificate, key));
     }
     let endpoint = endpoint(format!("https://{address}"), keepalive)?.tls_config(tls)?;
     Ok(endpoint.connect_lazy())
@@ -181,8 +190,9 @@ fn unverified_channel(
         .with_custom_certificate_verifier(Arc::new(NoVerification(provider)));
     let mut config = match identity {
         Some(identity) => builder.with_client_auth_cert(
-            CertificateDer::pem_slice_iter(&identity.certificate).collect::<Result<_, _>>()?,
-            PrivateKeyDer::from_pem_slice(&identity.key)?,
+            CertificateDer::pem_slice_iter(identity.certificate.as_bytes())
+                .collect::<Result<_, _>>()?,
+            PrivateKeyDer::from_pem_slice(clear_key(identity)?.as_bytes())?,
         )?,
         None => builder.with_no_client_auth(),
     };

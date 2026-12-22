@@ -110,6 +110,7 @@ dependencies = [
 name = "astrawl"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "clap",
  "hyper-util",
@@ -117,6 +118,7 @@ dependencies = [
  "prost-types",
  "protox",
  "rcgen",
+ "serde",
  "serde_json",
  "socket2",
  "tokio",

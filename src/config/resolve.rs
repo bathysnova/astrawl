@@ -6,7 +6,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use super::{Config, Mode, Name, Secret, Settings, SubscriptionMode, Target};
+use super::{Config, Mode, Name, Secret, Settings, SubscriptionList, SubscriptionMode, Target};
 use crate::connect::{Credentials, Transport};
 use crate::defaults;
 use crate::path;
@@ -197,7 +197,11 @@ impl Config {
         let credentials = match (username, password) {
             (Some(username), Some(password)) => Some(Credentials {
                 username,
-                password: password.expose().to_owned(),
+                // A sealed secret never leaves the store.
+                password: password
+                    .expose()
+                    .ok_or(ResolveError::IncompleteCredentials)?
+                    .to_owned(),
             }),
             (None, None) => None,
             _ => return Err(ResolveError::IncompleteCredentials),
@@ -252,30 +256,7 @@ impl Config {
             return Err(invalid("the sample interval is zero".to_owned()));
         }
 
-        // The origin goes on the prefix when there is one, else on each path.
-        let origin = subscription_list.origin.clone().unwrap_or_default();
-        let (prefix_origin, path_origin) = match subscription_list.prefix {
-            Some(_) => (origin, String::new()),
-            None => (String::new(), origin),
-        };
-        let parse = |text: &String, origin: &String| {
-            let elem = path::parse(text).map_err(|e| invalid(format!("{text}: {e}")))?;
-            Ok(Path {
-                origin: origin.clone(),
-                elem,
-                ..Default::default()
-            })
-        };
-        let prefix = subscription_list
-            .prefix
-            .as_ref()
-            .map(|text| parse(text, &prefix_origin))
-            .transpose()?;
-        let paths = subscription_list
-            .paths
-            .iter()
-            .map(|text| parse(text, &path_origin))
-            .collect::<Result<_, _>>()?;
+        let (prefix, paths) = parse_paths(subscription_list).map_err(invalid)?;
 
         let outputs = if subscription_list.outputs.is_empty() {
             target_outputs.clone()
@@ -298,6 +279,96 @@ impl Config {
             outputs,
         })
     }
+}
+
+/// Something which does not work in a configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// The faulty object, such as `target leaf1`.
+    pub object: String,
+    /// What is wrong with it.
+    pub error: ResolveError,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.object, self.error)
+    }
+}
+
+impl Config {
+    /// Everything wrong: references to objects which do not exist, invalid
+    /// subscription lists, and targets which cannot be collected.
+    ///
+    /// Objects nothing uses are checked too.
+    pub fn problems(&self) -> Vec<Problem> {
+        let mut problems = Vec::new();
+        let mut report = |object: String, result: Result<(), ResolveError>| {
+            if let Err(error) = result {
+                problems.push(Problem { object, error });
+            }
+        };
+        let references = |settings: &Settings| {
+            for name in &settings.subscription_lists {
+                find(&self.subscription_lists, "subscription list", name)?;
+            }
+            for name in &settings.outputs {
+                find(&self.outputs, "output", name)?;
+            }
+            Ok(())
+        };
+        for (name, template) in &self.templates {
+            report(format!("template {name}"), references(template));
+        }
+        for (name, list) in &self.subscription_lists {
+            let object = format!("subscription list {name}");
+            let outputs = list
+                .outputs
+                .iter()
+                .try_for_each(|output| find(&self.outputs, "output", output).map(|_| ()));
+            report(object.clone(), outputs);
+            let paths = parse_paths(list).map(|_| ()).map_err(|reason| {
+                ResolveError::InvalidSubscriptionList {
+                    name: name.clone(),
+                    reason,
+                }
+            });
+            report(object, paths);
+        }
+        for name in self.targets.keys() {
+            report(format!("target {name}"), self.resolve(name).map(|_| ()));
+        }
+        problems
+    }
+}
+
+/// The prefix and paths to send, or what is wrong with them.
+fn parse_paths(list: &SubscriptionList) -> Result<(Option<Path>, Vec<Path>), String> {
+    // The origin goes on the prefix when there is one, else on each path.
+    let origin = list.origin.clone().unwrap_or_default();
+    let (prefix_origin, path_origin) = match list.prefix {
+        Some(_) => (origin, String::new()),
+        None => (String::new(), origin),
+    };
+    let parse = |text: &String, origin: &String| {
+        let elem = path::parse(text).map_err(|e| format!("{text}: {e}"))?;
+        Ok::<_, String>(Path {
+            origin: origin.clone(),
+            elem,
+            ..Default::default()
+        })
+    };
+    let prefix = list
+        .prefix
+        .as_ref()
+        .map(|text| parse(text, &prefix_origin))
+        .transpose()?;
+    let paths = list
+        .paths
+        .iter()
+        .map(|text| parse(text, &path_origin))
+        .collect::<Result<_, _>>()?;
+    Ok((prefix, paths))
 }
 
 fn find<'a, T>(

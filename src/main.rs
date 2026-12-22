@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use astrawl::collect::{OnRetry, Timing, attempt_target, collect_target};
-use astrawl::config::{Mode, ResolvedSubscriptionList, ResolvedTarget, SubscriptionMode};
+use astrawl::config::{Mode, ResolvedSubscriptionList, ResolvedTarget, Secret, SubscriptionMode};
 use astrawl::connect::{ClientIdentity, Credentials, Transport, Verification};
 use astrawl::defaults;
+use astrawl::duration;
 use astrawl::output;
 use astrawl::path;
 use astrawl::proto::gnmi::{Encoding, Path};
@@ -39,9 +40,9 @@ struct Args {
     #[arg(long, value_enum)]
     encoding: Option<EncodingArg>,
 
-    /// Seconds between two samples [default: 10]
-    #[arg(long)]
-    sample_interval: Option<u64>,
+    /// Time between two samples, such as 30s or 1m [default: 10s]
+    #[arg(long, value_parser = duration::parse)]
+    sample_interval: Option<Duration>,
 
     /// Mode of the subscription list
     #[arg(long, value_enum, default_value_t = ModeArg::Stream)]
@@ -55,9 +56,9 @@ struct Args {
     #[arg(long)]
     suppress_redundant: bool,
 
-    /// Seconds after which unchanged values are sent anyway
-    #[arg(long)]
-    heartbeat_interval: Option<u64>,
+    /// Time after which unchanged values are sent anyway, such as 1m
+    #[arg(long, value_parser = duration::parse)]
+    heartbeat_interval: Option<Duration>,
 
     /// Only receive changes, without the initial state
     #[arg(long)]
@@ -167,7 +168,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         .iter()
         .map(|p| parse(p, path_origin))
         .collect::<Result<_, _>>()?;
-    let heartbeat_interval = args.heartbeat_interval.map(Duration::from_secs);
+    let heartbeat_interval = args.heartbeat_interval;
     let once = matches!(args.mode, ModeArg::Once);
     let subscription_mode = args
         .subscription_mode
@@ -196,9 +197,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mode = match subscription_mode {
         _ if once => Mode::Once,
         SubscriptionModeArg::Sample => Mode::Stream(SubscriptionMode::Sample {
-            sample_interval: args
-                .sample_interval
-                .map_or(defaults::SAMPLE_INTERVAL, Duration::from_secs),
+            sample_interval: args.sample_interval.unwrap_or(defaults::SAMPLE_INTERVAL),
             suppress_redundant: args.suppress_redundant,
             heartbeat_interval,
         }),
@@ -212,14 +211,14 @@ async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     } else {
         let verification = match args.tls_ca {
             _ if args.tls_skip_verify => Verification::Disabled,
-            Some(path) => Verification::Authority(std::fs::read(path)?),
+            Some(path) => Verification::Authority(std::fs::read_to_string(path)?),
             None => Verification::SystemRoots,
         };
         // clap guarantees that both or none are given.
         let identity = match (args.tls_cert, args.tls_key) {
             (Some(certificate), Some(key)) => Some(ClientIdentity {
-                certificate: std::fs::read(certificate)?,
-                key: std::fs::read(key)?,
+                certificate: std::fs::read_to_string(certificate)?,
+                key: Secret::new(std::fs::read_to_string(key)?),
             }),
             _ => None,
         };

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use astrawl::collect::{CollectError, TargetNotification, Timing, attempt_target};
-use astrawl::config::{Mode, ResolvedTarget, SubscriptionMode};
+use astrawl::config::{Mode, ResolvedTarget, Secret, SubscriptionMode};
 use astrawl::connect::{ClientIdentity, Credentials, Transport, Verification};
 use astrawl::output;
 use astrawl::proto::gnmi::{
@@ -242,7 +242,10 @@ async fn skipping_verification_accepts_an_unknown_authority() {
 async fn mutual_tls_requires_the_client_certificate() {
     let fake = FakeTarget::start_mutual_tls().await;
     let (certificate, key) = fake.client_identity().expect("a secure target");
-    let identity = ClientIdentity { certificate, key };
+    let identity = ClientIdentity {
+        certificate,
+        key: Secret::new(key),
+    };
 
     // With and without server verification, which use different TLS stacks.
     for verification in [authority(&fake), Verification::Disabled] {

@@ -92,3 +92,10 @@ pub const API_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Time the command line waits for a node to answer.
 pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longest time a finishing collection keeps reading what has arrived.
+pub const FINISH_READ: Duration = Duration::from_secs(1);
+
+/// Time a stopping node takes at most to write what it received. Fits in the
+/// 10 s Docker leaves before killing.
+pub const STOP_TIMEOUT: &str = "8s";

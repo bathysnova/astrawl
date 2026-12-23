@@ -108,12 +108,16 @@ async fn a_list_without_data_is_synced() {
         "mode": {"STREAM": {"ON_CHANGE": {}}},
         "updates_only": true,
     });
-    node.put("/v1/subscription-lists/system", list).await;
+    // A list of its own: nothing received before can be counted for it.
+    created(&node, "/v1/subscription-lists/quiet", list).await;
+    let (_, mut target) = node.get("/v1/targets/leaf").await;
+    target["subscription_lists"] = json!(["quiet"]);
+    node.put("/v1/targets/leaf", target).await;
 
-    let synced = |status: &Value| status["targets"]["leaf"]["system"]["synced"] == true;
+    let synced = |status: &Value| status["targets"]["leaf"]["quiet"]["synced"] == true;
     let status = wait_for_status(&node, synced).await;
 
-    let collection = &status["targets"]["leaf"]["system"];
+    let collection = &status["targets"]["leaf"]["quiet"];
     assert_eq!(collection["last_received"], Value::Null);
     assert_eq!(collection["error"], Value::Null);
 }

@@ -245,6 +245,8 @@ pub async fn collect_target(
         .map_err(|reasons| reasons.join("; "))?;
     // Aborts the remaining subscription lists when dropped.
     let mut tasks = JoinSet::new();
+    // Held until the end: the lists are never asked to finish here.
+    let (_keep, stop) = watch::channel(());
     let (session, _retry_max) = Session::new(&target, timing.keepalive(&target))?;
     for list in &target.subscription_lists {
         let (call, _) = Call::new(
@@ -252,6 +254,7 @@ pub async fn collect_target(
             list.clone(),
             timing.clone(),
             notifications.clone(),
+            stop.clone(),
         );
         tasks.spawn(call.keep(on_event.clone()));
     }
@@ -335,15 +338,21 @@ pub(crate) struct Call {
     outputs: watch::Receiver<Arc<BTreeSet<Name>>>,
     timing: Timing,
     notifications: mpsc::Sender<TargetNotification>,
+    /// Closed to ask the call to finish.
+    stop: watch::Receiver<()>,
 }
 
 impl Call {
+    /// The call finishes once the sender of `stop` is dropped: it queues what
+    /// has already arrived, then ends.
+    ///
     /// Also returns what changes the outputs of the data still to come.
     pub(crate) fn new(
         session: Session,
         list: ResolvedSubscriptionList,
         timing: Timing,
         notifications: mpsc::Sender<TargetNotification>,
+        stop: watch::Receiver<()>,
     ) -> (Self, watch::Sender<Arc<BTreeSet<Name>>>) {
         let (sender, outputs) = watch::channel(Arc::new(list.outputs.clone()));
         let call = Self {
@@ -352,6 +361,7 @@ impl Call {
             outputs,
             timing,
             notifications,
+            stop,
         };
         (call, sender)
     }
@@ -367,6 +377,9 @@ impl Call {
                 Err(CollectError::NoReader) => return Err(CollectError::NoReader),
                 Err(error) => error,
             };
+            if self.stopping() {
+                return Ok(());
+            }
             let Some(on_event) = &on_event else {
                 return Err(error);
             };
@@ -398,11 +411,22 @@ impl Call {
                 },
             );
             // Refused credentials keep their own delay.
-            self.wait(delay, code != Some(Code::Unauthenticated)).await;
+            tokio::select! {
+                () = closed(self.stop.clone()) => return Ok(()),
+                () = self.wait(delay, code != Some(Code::Unauthenticated)) => {}
+            }
         }
     }
 
+    fn stopping(&self) -> bool {
+        self.stop.has_changed().is_err()
+    }
+
     fn tell(&self, on_event: &OnEvent, event: Event<'_>) {
+        // The list may already run again: its status is no longer ours.
+        if self.stopping() {
+            return;
+        }
         on_event(&self.session.connection.name, &self.list.name, event);
     }
 
@@ -457,7 +481,11 @@ impl Call {
 
         // The target must send its state, or its end, whatever the mode.
         let mut stall = Some(self.timing.initial_state_timeout);
-        let subscribed = expect(stall, client.subscribe(call)).await;
+        let subscribed = tokio::select! {
+            biased;
+            () = closed(self.stop.clone()) => return Ok(()),
+            subscribed = expect(stall, client.subscribe(call)) => subscribed,
+        };
         match (login, &subscribed) {
             (Some(mut state), Ok(_)) => *state = Credential::Accepted,
             (Some(mut state), Err(error)) => self.note_failure(&mut state, error),
@@ -467,7 +495,14 @@ impl Call {
         let mut responses = subscribed?.into_inner();
 
         loop {
-            let response = match expect(stall, responses.message()).await {
+            // Never raced against the sending below, which would lose the
+            // notification being queued.
+            let next = tokio::select! {
+                biased;
+                () = closed(self.stop.clone()) => break,
+                next = expect(stall, responses.message()) => next,
+            };
+            let response = match next {
                 Ok(Some(response)) => response,
                 Ok(None) => return Err(CollectError::Closed),
                 Err(error) => {
@@ -479,16 +514,7 @@ impl Call {
             #[allow(deprecated)] // Older devices report errors in the stream.
             match response.response {
                 Some(subscribe_response::Response::Update(notification)) => {
-                    let item = TargetNotification {
-                        target: connection.name.clone(),
-                        subscription_list: list.name.clone(),
-                        outputs: self.outputs.borrow().clone(),
-                        notification,
-                    };
-                    self.notifications
-                        .send(item)
-                        .await
-                        .map_err(|_| CollectError::NoReader)?;
+                    self.queue(notification).await?;
                 }
                 Some(subscribe_response::Response::SyncResponse(_)) => {
                     if let Some(on_event) = on_event {
@@ -506,6 +532,32 @@ impl Call {
                 None => {}
             }
         }
+
+        // Only what has already arrived, and within a bound as a busy target
+        // never stops sending.
+        let end = Instant::now() + defaults::FINISH_READ;
+        while Instant::now() < end {
+            let Ok(Ok(Some(response))) = timeout(Duration::ZERO, responses.message()).await else {
+                break;
+            };
+            if let Some(subscribe_response::Response::Update(notification)) = response.response {
+                self.queue(notification).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn queue(&self, notification: Notification) -> Result<(), CollectError> {
+        let item = TargetNotification {
+            target: self.session.connection.name.clone(),
+            subscription_list: self.list.name.clone(),
+            outputs: self.outputs.borrow().clone(),
+            notification,
+        };
+        self.notifications
+            .send(item)
+            .await
+            .map_err(|_| CollectError::NoReader)
     }
 
     /// Same as [`Call::note_failure`], for a call not holding the login.
@@ -530,6 +582,11 @@ impl Call {
             _ => {}
         }
     }
+}
+
+/// Completes once the sender is dropped.
+async fn closed(mut stop: watch::Receiver<()>) {
+    while stop.changed().await.is_ok() {}
 }
 
 /// Waits for an answer of the target, for at most `stall` if set.

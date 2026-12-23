@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
 
 use crate::collect::{Call, Connection, OnEvent, Session, TargetNotification, Timing};
 use crate::config::{Config, Name, ResolveError, ResolvedSubscriptionList, ResolvedTarget};
@@ -29,8 +28,11 @@ pub struct Changes {
     pub conflicts: BTreeMap<Name, Vec<ResolveError>>,
 }
 
-/// Collects every target of the last configuration applied. Dropping it stops
-/// everything.
+/// Collects every target of the last configuration applied.
+///
+/// A collection which is stopped, or all of them when the collector is dropped,
+/// finishes by itself: it queues what has arrived, then releases its sender.
+/// `notifications` thus closes once nothing is left to come.
 pub struct Collector {
     timing: Timing,
     notifications: mpsc::Sender<TargetNotification>,
@@ -48,16 +50,8 @@ struct Target {
 struct List {
     running: ResolvedSubscriptionList,
     outputs: watch::Sender<Arc<BTreeSet<Name>>>,
-    _task: Task,
-}
-
-/// A task aborted when dropped.
-struct Task(JoinHandle<()>);
-
-impl Drop for Task {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
+    /// Dropping it asks the collection to finish.
+    _stop: watch::Sender<()>,
 }
 
 impl Collector {
@@ -180,21 +174,23 @@ impl Collector {
     }
 
     fn start(&self, target: &Target, list: ResolvedSubscriptionList) -> List {
+        let (stop, stopped) = watch::channel(());
         let (call, outputs) = Call::new(
             target.session.clone(),
             list.clone(),
             self.timing.clone(),
             self.notifications.clone(),
+            stopped,
         );
         let on_event = self.on_event.clone();
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
             // Only ends once a `Once` list is served, or if nobody reads.
             let _ = call.keep(Some(on_event)).await;
         });
         List {
             running: list,
             outputs,
-            _task: Task(task),
+            _stop: stop,
         }
     }
 }

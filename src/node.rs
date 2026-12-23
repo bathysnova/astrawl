@@ -46,13 +46,16 @@ pub struct Status {
 
 struct State {
     store: Store,
-    collector: Collector,
+    /// None once the node is stopping.
+    collector: Option<Collector>,
 }
 
 /// A node collecting what its configuration says.
 pub struct Node {
     state: Mutex<State>,
     status: Arc<Mutex<Status>>,
+    /// Closes once the writing thread has written everything.
+    written: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl Node {
@@ -74,8 +77,11 @@ impl Node {
         let (failed, failure) = oneshot::channel();
 
         let seen = status.clone();
+        let (done, written) = oneshot::channel::<()>();
         // A thread of its own, as writing may block.
         std::thread::spawn(move || {
+            // Dropped when the thread ends.
+            let _done = done;
             while let Some(item) = received.blocking_recv() {
                 update_collection(&seen, &item.target, &item.subscription_list, |c| {
                     c.last_received = Some(now_millis());
@@ -115,11 +121,30 @@ impl Node {
         });
         let collector = Collector::new(Timing::default(), notifications, on_event);
         let node = Arc::new(Self {
-            state: Mutex::new(State { store, collector }),
+            state: Mutex::new(State {
+                store,
+                collector: Some(collector),
+            }),
             status,
+            written: Mutex::new(Some(written)),
         });
         node.reconcile(&mut lock(&node.state));
         (node, failure)
+    }
+
+    /// Stops collecting, and returns once everything received is written. Later
+    /// changes are saved, but not collected.
+    ///
+    /// This lasts as long as the output takes: the caller bounds it. Only the
+    /// first call waits.
+    pub async fn stop(&self) {
+        // The last senders go with the collections, which ends the thread.
+        lock(&self.state).collector = None;
+        let written = lock(&self.written).take();
+        if let Some(written) = written {
+            // Only ever fails: the thread drops its sender without using it.
+            let _ = written.await;
+        }
     }
 
     /// The current configuration, secrets included.
@@ -157,6 +182,9 @@ impl Node {
         // Held while collections start, so that their first news is not lost.
         let mut status = lock(&self.status);
         let State { store, collector } = state;
+        let Some(collector) = collector else {
+            return;
+        };
         let Changes {
             started,
             stopped,

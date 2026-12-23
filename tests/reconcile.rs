@@ -3,14 +3,19 @@
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::io;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use astrawl::collect::{Event, OnEvent, TargetNotification, Timing};
 use astrawl::config::{Config, Mode, Name, Output, Settings, SubscriptionList, Target};
 use astrawl::connect::Transport;
+use astrawl::node::Node;
+use astrawl::proto::gnmi::typed_value;
 use astrawl::reconcile::{Changes, Collector};
+use astrawl::store::StoreError;
 use support::client::{FAST_SAMPLE, ON_CHANGE, names, path, receive};
+use support::directory::Directory;
 use support::{FakeTarget, soon};
 use tokio::sync::mpsc;
 
@@ -338,4 +343,106 @@ async fn a_lower_retry_max_applies_to_the_wait_in_progress() {
     collector.apply(&config);
 
     soon(retries.recv()).await.unwrap();
+}
+
+/// The number of each sample the fake target sent.
+fn number(item: &TargetNotification) -> u64 {
+    let value = item.notification.update[0].val.as_ref();
+    match value.and_then(|v| v.value.as_ref()) {
+        Some(typed_value::Value::UintVal(number)) => *number,
+        other => panic!("not a sample: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_released_list_hands_over_what_it_received() {
+    let fake = FakeTarget::start().await;
+    // A reader which is late: almost everything waits in the connection.
+    let (sender, mut notifications) = mpsc::channel(1);
+    let mut collector = Collector::new(Timing::default(), sender, Arc::new(|_, _, _| {}));
+    collector.apply(&config(&fake));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    drop(collector);
+
+    let mut numbers = Vec::new();
+    soon(async {
+        while let Some(item) = notifications.recv().await {
+            numbers.push(number(&item));
+        }
+    })
+    .await;
+    // Samples come every 20 ms.
+    assert!(numbers.len() >= 10, "{numbers:?}");
+    assert_eq!(numbers, (0..numbers.len() as u64).collect::<Vec<_>>());
+}
+
+/// An output which blocks until opened, then keeps what it got.
+#[derive(Clone, Default)]
+struct Gate(Arc<(Mutex<Gated>, Condvar)>);
+
+#[derive(Default)]
+struct Gated {
+    open: bool,
+    written: Vec<u8>,
+}
+
+impl Gate {
+    fn open(&self) {
+        self.0.0.lock().unwrap().open = true;
+        self.0.1.notify_all();
+    }
+
+    fn lines(&self) -> Vec<serde_json::Value> {
+        let gated = self.0.0.lock().unwrap();
+        String::from_utf8_lossy(&gated.written)
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a whole line"))
+            .collect()
+    }
+}
+
+impl io::Write for Gate {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let (gated, opened) = &*self.0;
+        let mut gated = gated.lock().unwrap();
+        while !gated.open {
+            gated = opened.wait(gated).unwrap();
+        }
+        gated.written.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_stopping_node_writes_everything_it_received() {
+    let fake = FakeTarget::start().await;
+    let directory = Directory::new();
+    let gate = Gate::default();
+    let (node, _failure) = Node::start(directory.open(), gate.clone());
+    let wanted = config(&fake);
+    node.update(|_, config| {
+        *config = wanted;
+        Ok::<_, StoreError>(())
+    })
+    .expect("saved");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let stopping = tokio::spawn(async move { node.stop().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!stopping.is_finished(), "stopped before writing");
+    gate.open();
+    soon(stopping).await.expect("stop");
+
+    let numbers: Vec<u64> = gate
+        .lines()
+        .iter()
+        .map(|line| line["value"].as_u64().expect("sample number"))
+        .collect();
+    assert!(numbers.len() >= 10, "{numbers:?}");
+    assert_eq!(numbers, (0..numbers.len() as u64).collect::<Vec<_>>());
 }

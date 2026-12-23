@@ -2,12 +2,13 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use astrawl::BoxError;
 use astrawl::api::{self, CERTIFICATE_FILE, Identity, TOKEN_FILE};
-use astrawl::defaults;
 use astrawl::node::Node;
 use astrawl::store::Store;
+use astrawl::{defaults, duration};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -33,6 +34,10 @@ pub(crate) struct Args {
     /// generated at first start (repeatable)
     #[arg(long = "name")]
     names: Vec<String>,
+
+    /// Longest time to write out what was received, when stopping
+    #[arg(long, value_parser = duration::parse, default_value = defaults::STOP_TIMEOUT)]
+    stop_timeout: Duration,
 }
 
 pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
@@ -77,11 +82,28 @@ pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
             }
         }
     };
+    let (stopping, stopped) = oneshot::channel();
     let stop = async {
         stop.await;
         eprintln!("stopping");
+        let _ = stopping.send(());
     };
-    api::serve(listener, &identity, node, stop).await?;
+    // While the API finishes its requests, not after.
+    let finishing = async {
+        if stopped.await.is_err() {
+            return Ok(());
+        }
+        tokio::select! {
+            done = tokio::time::timeout(args.stop_timeout, node.stop()) => done.map_err(|_| {
+                "the output did not take everything in time: the rest is lost (see --stop-timeout)"
+            }),
+            () = signal() => Err("stopped at once: what was not written is lost"),
+        }
+    };
+    let serving = api::serve(listener, &identity, node.clone(), stop);
+    let (served, finished) = tokio::join!(serving, finishing);
+    served?;
+    finished?;
     match failure.await {
         Ok(error) => Err(format!("cannot write the output: {error}").into()),
         Err(_) => Ok(()),

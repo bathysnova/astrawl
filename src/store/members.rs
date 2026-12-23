@@ -5,8 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Store, StoreError, Versioned};
-use crate::time::now_millis;
+use super::{Store, StoreError, Version, Versioned};
 
 /// A node of the cluster, as the others know it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -32,12 +31,12 @@ fn set<T: Clone + PartialEq>(
     entries: &mut BTreeMap<String, Versioned<T>>,
     key: &str,
     value: Option<T>,
+    version: Version,
 ) -> bool {
-    let old = entries.get(key);
-    if old.and_then(|entry| entry.value.as_ref()) == value.as_ref() {
+    let old = entries.get(key).and_then(|entry| entry.value.as_ref());
+    if old == value.as_ref() {
         return false;
     }
-    let version = old.map_or(0, |entry| entry.version + 1).max(now_millis());
     entries.insert(key.to_owned(), Versioned { version, value });
     true
 }
@@ -54,6 +53,11 @@ impl Store {
         present(&self.nodes)
     }
 
+    /// The node of this identifier: `None` if unknown, `Some(None)` if removed.
+    pub fn node(&self, id: &str) -> Option<Option<&Member>> {
+        self.nodes.get(id).map(|entry| entry.value.as_ref())
+    }
+
     /// Every token not revoked, as the hash of its secret and its expiry.
     pub fn join_tokens(&self) -> impl Iterator<Item = (&String, u64)> {
         present(&self.join_tokens).map(|(hash, &expiry)| (hash, expiry))
@@ -61,8 +65,9 @@ impl Store {
 
     /// Adds, changes or removes a node, and saves.
     pub fn set_node(&mut self, id: &str, member: Option<Member>) -> Result<(), StoreError> {
+        let version = self.next_version();
         let before = self.nodes.clone();
-        if !set(&mut self.nodes, id, member) {
+        if !set(&mut self.nodes, id, member, version) {
             return Ok(());
         }
         self.save(&self.config, &self.versions)
@@ -71,8 +76,9 @@ impl Store {
 
     /// Adds or revokes a join token, and saves.
     pub fn set_join_token(&mut self, hash: &str, expiry: Option<u64>) -> Result<(), StoreError> {
+        let version = self.next_version();
         let before = self.join_tokens.clone();
-        if !set(&mut self.join_tokens, hash, expiry) {
+        if !set(&mut self.join_tokens, hash, expiry, version) {
             return Ok(());
         }
         self.save(&self.config, &self.versions)

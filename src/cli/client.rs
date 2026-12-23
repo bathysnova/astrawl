@@ -156,9 +156,19 @@ pub(crate) enum Written {
     Stale,
 }
 
-/// The body of a successful answer, or the error the node gave.
+/// The body of a successful answer, or the error the node gave. Says which
+/// nodes did not confirm a change.
 fn accept(Answer { status, body, .. }: Answer) -> Result<Value, BoxError> {
     if status.is_success() {
+        for missing in body["missing"].as_array().into_iter().flatten() {
+            let (node, reason) = (&missing["node"], &missing["reason"]);
+            let (node, reason) = (node.as_str(), reason.as_str());
+            eprintln!(
+                "warning: not confirmed by {} ({}): it gets it once back",
+                node.unwrap_or("a node"),
+                reason.unwrap_or("no reason given")
+            );
+        }
         return Ok(body);
     }
     match body["error"].as_str() {

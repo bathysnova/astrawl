@@ -3,9 +3,23 @@ syntax = "proto3";
 
 package astrawl.cluster.v1;
 
-service Cluster {
-  // The only call accepted without a certificate: it takes a join token.
+// The only call accepted without a certificate: it takes a join token.
+service Joining {
   rpc Join(JoinRequest) returns (JoinResponse);
+}
+
+// Only for the nodes of the cluster.
+service Cluster {
+  // Answered once the objects are on disk.
+  rpc Push(PushRequest) returns (PushResponse);
+  rpc Sync(SyncRequest) returns (SyncResponse);
+}
+
+message Version {
+  // Hybrid logical clock: milliseconds since the Unix epoch, then a counter.
+  uint64 clock = 1;
+  // Which settles ties.
+  string node_id = 2;
 }
 
 message Key {
@@ -15,7 +29,7 @@ message Key {
 
 message Object {
   Key key = 1;
-  uint64 version = 2;
+  Version version = 2;
   // JSON as in config.json, with empty secrets. Absent once removed.
   optional string value = 3;
   // By field, in clear: only ever sent inside TLS, never logged.
@@ -37,4 +51,33 @@ message JoinRequest {
 
 message JoinResponse {
   repeated Object objects = 1;
+}
+
+message PushRequest {
+  repeated Object objects = 1;
+}
+
+message PushResponse {}
+
+message VersionedKey {
+  Key key = 1;
+  Version version = 2;
+  bool removed = 3;
+}
+
+message SyncRequest {
+  // Of every key and version.
+  bytes digest = 1;
+  uint64 now = 2;
+  // Empty at first, given when the digests differ.
+  repeated VersionedKey versions = 3;
+}
+
+message SyncResponse {
+  bool same = 1;
+  uint64 now = 2;
+  // What the caller lacks.
+  repeated Object objects = 3;
+  // What it should push back.
+  repeated Key wanted = 4;
 }

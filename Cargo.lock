@@ -122,6 +122,7 @@ dependencies = [
  "rcgen",
  "rpassword",
  "rustls-native-certs",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "tokio",

@@ -175,7 +175,8 @@ fn names_are_restricted() {
 fn removed_objects_leave_a_tombstone_and_only_changes_get_a_new_version() {
     let directory = Directory::new();
     let mut store = filled(&directory);
-    let version = |kind: &str, name: &str| directory.object(kind, name)["version"].as_u64();
+    let version =
+        |kind: &str, name: &str| directory.object(kind, name)["version"]["clock"].as_u64();
     let output = version("outputs", "stdout");
     let target = version("targets", "leaf");
 
@@ -183,7 +184,7 @@ fn removed_objects_leave_a_tombstone_and_only_changes_get_a_new_version() {
 
     let removed = directory.object("targets", "leaf");
     assert!(removed["value"].is_null());
-    assert!(removed["version"].as_u64() > target);
+    assert!(removed["version"]["clock"].as_u64() > target);
     assert_eq!(version("outputs", "stdout"), output);
     drop(store);
     assert!(directory.open().config().targets.is_empty());

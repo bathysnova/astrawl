@@ -108,6 +108,28 @@ pub(crate) async fn join_token(command: JoinTokenCommand) -> Result<(), BoxError
     Ok(render::print(&text)?)
 }
 
+#[derive(clap::Args)]
+pub(crate) struct ApiTokenCommand {
+    #[command(flatten)]
+    api: ApiFlags,
+    #[command(subcommand)]
+    action: ApiTokenAction,
+}
+
+#[derive(Subcommand)]
+enum ApiTokenAction {
+    /// Replace the API token on every node, for instance if it leaked
+    Rotate,
+}
+
+pub(crate) async fn api_token(command: ApiTokenCommand) -> Result<(), BoxError> {
+    let api = Node::new(&command.api)?;
+    let ApiTokenAction::Rotate = command.action;
+    api.post("/v1/api-token", &json!({})).await?;
+    let text = "API token replaced: the `token` file of each node holds the new one\n";
+    Ok(render::print(text)?)
+}
+
 fn entries(map: &Value) -> impl Iterator<Item = (&String, &Value)> {
     map.as_object().into_iter().flatten()
 }

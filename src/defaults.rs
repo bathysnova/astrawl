@@ -113,5 +113,17 @@ pub const MAX_CLUSTER_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// conflicts between changes are settled by time.
 pub const MAX_CLOCK_SKEW: Duration = Duration::from_secs(60);
 
+/// Time between two synchronisations with one of the other nodes.
+pub const SYNC_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Time a write waits for the other nodes to confirm it.
+pub const PUSH_WAIT: Duration = Duration::from_secs(1);
+
+/// Time a call to another node takes at most.
+pub const CLUSTER_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Difference between the clocks of two nodes worth a warning.
+pub const CLOCK_WARNING: Duration = Duration::from_secs(5);
+
 /// How long a join token is valid, unless asked otherwise.
 pub const JOIN_TOKEN_TTL: Duration = Duration::from_secs(3600);

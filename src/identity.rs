@@ -25,6 +25,7 @@ const NODE_FILE: &str = "node.json";
 const NODE_FORMAT: u32 = 1;
 
 /// What the nodes of a cluster share. Secrets are in clear.
+#[derive(Clone)]
 pub(crate) struct Cluster {
     pub(crate) ca_certificate: String,
     pub(crate) ca_key: String,
@@ -36,14 +37,24 @@ impl Cluster {
     pub(crate) fn generate() -> Result<Self, StoreError> {
         let key = KeyPair::generate().map_err(failed)?;
         let certificate = authority().self_signed(&key).map_err(failed)?;
-        let mut token = [0; 32];
-        rand::fill(&mut token).map_err(|_| StoreError::Encryption)?;
         Ok(Self {
             ca_certificate: certificate.pem(),
             ca_key: key.serialize_pem(),
-            api_token: URL_SAFE_NO_PAD.encode(token),
+            api_token: Self::new_api_token()?,
         })
     }
+
+    pub(crate) fn new_api_token() -> Result<String, StoreError> {
+        let mut token = [0; 32];
+        rand::fill(&mut token).map_err(|_| StoreError::Encryption)?;
+        Ok(URL_SAFE_NO_PAD.encode(token))
+    }
+}
+
+/// The identifier of the node holding this public key (`SubjectPublicKeyInfo`,
+/// DER).
+pub(crate) fn node_id(public_key: &[u8]) -> String {
+    cluster::hex(&digest::digest(&digest::SHA256, public_key).as_ref()[..16])
 }
 
 /// The CA certificate, the same each time but for its key: signing needs its
@@ -98,7 +109,7 @@ pub fn local_node(store: &Store, name: Option<&str>) -> Result<LocalNode, StoreE
     let public = KeyPair::from_pem(&key)
         .map_err(failed)?
         .subject_public_key_info();
-    let id = cluster::hex(&digest::digest(&digest::SHA256, &public).as_ref()[..16]);
+    let id = node_id(&public);
     let saved = node.as_ref().map(|node| node.name.as_str());
     let name = match name.or(saved.filter(|name| !name.is_empty())) {
         Some(name) => name.to_owned(),
@@ -157,6 +168,7 @@ impl Identity {
     ) -> Result<Self, StoreError> {
         store.initialize()?;
         let local = local_node(store, None)?;
+        store.set_node_id(&local.id);
         let Some(mut node) = read_node(store)? else {
             return Err(StoreError::Corrupted(
                 NODE_FILE.into(),

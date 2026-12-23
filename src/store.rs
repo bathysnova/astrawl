@@ -29,7 +29,7 @@ pub use members::Member;
 use members::{JoinTokens, Nodes};
 
 /// Version of the layout of `config.json`.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 
 const CONFIG_FILE: &str = "config.json";
 const KEY_FILE: &str = "key";
@@ -40,12 +40,26 @@ const FILE_PLACE: &str = "file";
 /// Problems listed in an error message.
 const SHOWN_PROBLEMS: usize = 10;
 
+/// When and where an object was last written, compared in that order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Version {
+    /// Hybrid logical clock: milliseconds since the Unix epoch, then a counter
+    /// in the 16 low bits. It never goes back, whatever the wall clock does.
+    pub clock: u64,
+    /// The node which wrote, settling ties.
+    pub node: String,
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-{}", self.clock, self.node)
+    }
+}
+
 /// An object, or the fact that it was removed.
 #[derive(Clone, Serialize, Deserialize)]
 struct Versioned<T> {
-    /// Milliseconds since the Unix epoch of the last change, kept increasing
-    /// even if the clock goes back.
-    version: u64,
+    version: Version,
     /// `None` once removed.
     value: Option<T>,
 }
@@ -53,7 +67,7 @@ struct Versioned<T> {
 type Objects<T> = BTreeMap<Name, Versioned<T>>;
 
 /// Versions by kind, as [`Object::PATH`], then name. Removed objects keep one.
-type Versions = BTreeMap<(&'static str, Name), u64>;
+type Versions = BTreeMap<(&'static str, Name), Version>;
 
 /// [`Cluster`] as saved.
 #[derive(Serialize, Deserialize)]
@@ -85,7 +99,8 @@ impl Document {
         fn saved<T: Object>(config: &Config, versions: &Versions) -> Objects<T> {
             let of_kind = versions.iter().filter(|((kind, _), _)| *kind == T::PATH);
             of_kind
-                .map(|((_, name), &version)| {
+                .map(|((_, name), version)| {
+                    let version = version.clone();
                     let value = T::all(config).get(name).cloned();
                     (name.clone(), Versioned { version, value })
                 })
@@ -123,7 +138,7 @@ impl Document {
 fn mark<T: Object>(
     old: &Config,
     new: &Config,
-    version: u64,
+    version: &Version,
     versions: &mut Versions,
 ) -> Result<(), StoreError> {
     let (old, new) = (T::all(old), T::all(new));
@@ -134,7 +149,7 @@ fn mark<T: Object>(
         if !old.contains_key(name) && !is_valid_name(name) {
             return Err(StoreError::InvalidName(name.clone()));
         }
-        versions.insert((T::PATH, name.clone()), version);
+        versions.insert((T::PATH, name.clone()), version.clone());
     }
     Ok(())
 }
@@ -226,7 +241,9 @@ pub struct Store {
     problems: Vec<Problem>,
     versions: Versions,
     /// Not part of the configuration: it has its own rules. With its version.
-    cluster: Option<(u64, Cluster)>,
+    cluster: Option<(Version, Cluster)>,
+    /// Stamped on what is written here.
+    node_id: String,
     nodes: Nodes,
     join_tokens: JoinTokens,
     /// Locked as long as it is open.
@@ -313,6 +330,7 @@ impl Store {
             config: Arc::new(config),
             versions,
             cluster,
+            node_id: String::new(),
             nodes,
             join_tokens,
             _lock: lock,
@@ -330,12 +348,39 @@ impl Store {
         if self.cluster.is_some() {
             return Ok(());
         }
-        self.cluster = Some((now_millis(), Cluster::generate()?));
+        self.cluster = Some((self.next_version(), Cluster::generate()?));
         let saved = self.save(&self.config, &self.versions);
         if saved.is_err() {
             self.cluster = None;
         }
         saved
+    }
+
+    /// Names the node writing from now on.
+    pub(crate) fn set_node_id(&mut self, id: &str) {
+        self.node_id = id.to_owned();
+    }
+
+    /// Later than any version known here.
+    fn next_version(&self) -> Version {
+        Version {
+            clock: (now_millis() << 16).max(self.clock().saturating_add(1)),
+            node: self.node_id.clone(),
+        }
+    }
+
+    /// Replaces the token of the API, on this node and, once replicated, on all.
+    pub(crate) fn rotate_api_token(&mut self) -> Result<(), StoreError> {
+        let version = self.next_version();
+        let Some(before) = self.cluster.clone() else {
+            return Ok(());
+        };
+        let mut shared = before.1.clone();
+        shared.api_token = Cluster::new_api_token()?;
+        self.cluster = Some((version, shared));
+        self.save(&self.config, &self.versions)
+            .inspect_err(|_| self.cluster = Some(before))?;
+        self.write_token()
     }
 
     /// What the nodes of the cluster share, once initialized.
@@ -375,9 +420,9 @@ impl Store {
     }
 
     /// The version of an object, which every change of it increases.
-    pub fn version<T: Object>(&self, name: &str) -> Option<u64> {
+    pub fn version<T: Object>(&self, name: &str) -> Option<Version> {
         T::all(&self.config).get(name)?;
-        self.versions.get(&(T::PATH, name.to_owned())).copied()
+        self.versions.get(&(T::PATH, name.to_owned())).cloned()
     }
 
     /// Applies a change and saves it, entirely or not at all.
@@ -411,8 +456,7 @@ impl Store {
             subscription_lists: _,
             outputs: _,
         } = &config;
-        let newest = self.versions.values().max().copied().unwrap_or(0);
-        let version = now_millis().max(newest.saturating_add(1));
+        let version = &self.next_version();
         let mut versions = self.versions.clone();
         mark::<Settings>(&self.config, &config, version, &mut versions)?;
         mark::<Target>(&self.config, &config, version, &mut versions)?;
@@ -451,6 +495,7 @@ impl Store {
         let path = self.directory.join(CONFIG_FILE);
         let mut document = Document::new(&sealed, versions);
         if let Some((version, cluster)) = &self.cluster {
+            let version = version.clone();
             let seal = |field: &str, clear: &str| {
                 let sealed = self.key.seal(&format!("cluster/{field}"), clear)?;
                 Ok::<_, StoreError>(Secret::from_sealed(sealed))
@@ -461,7 +506,7 @@ impl Store {
                 api_token: seal("api_token", &cluster.api_token)?,
             };
             document.cluster = Some(Versioned {
-                version: *version,
+                version,
                 value: Some(value),
             });
         }

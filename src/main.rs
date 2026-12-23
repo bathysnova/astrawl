@@ -47,6 +47,8 @@ enum Command {
     Node(cli::NodeCommand),
     /// Manage the tokens with which nodes join the cluster
     JoinToken(cli::JoinTokenCommand),
+    /// Replace the token of the API
+    ApiToken(cli::ApiTokenCommand),
 }
 
 #[tokio::main]
@@ -61,6 +63,7 @@ async fn main() -> ExitCode {
         Command::Status(command) => cli::status(command).await,
         Command::Node(command) => cli::node(command).await,
         Command::JoinToken(command) => cli::join_token(command).await,
+        Command::ApiToken(command) => cli::api_token(command).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

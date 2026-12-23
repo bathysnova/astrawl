@@ -1,11 +1,20 @@
-//! What nodes say to each other, on a port of their own. For now, how a node
-//! joins: it proves it holds a token, after checking that the member answering
-//! belongs to the cluster the token is from.
+//! What nodes say to each other, on a port of their own, over TLS where both
+//! sides prove who they are.
+//!
+//! A node joins by proving it holds a token, after checking that the member
+//! answering belongs to the cluster the token is from. From then on, every write
+//! is pushed to the others, and a periodic synchronisation repairs the rest.
 
 mod join;
+mod peers;
+mod server;
+mod tls;
 mod token;
 
-pub use join::{Joiner, join, register, serve};
+pub use join::{Joiner, join, register};
+pub use peers::Missing;
+pub(crate) use peers::Peers;
+pub use server::serve;
 pub use token::JoinToken;
 pub(crate) use token::hex;
 

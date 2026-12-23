@@ -3,14 +3,16 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::cluster::{Missing, Peers};
 use crate::collect::{Event, OnEvent, TargetNotification, Timing, describe};
 use crate::config::{Config, Name};
 use crate::output;
+use crate::proto::cluster::Object;
 use crate::reconcile::{Changes, Collector};
 use crate::store::{Store, StoreError};
 use crate::time::now_millis;
@@ -54,6 +56,8 @@ struct State {
 pub struct Node {
     state: Mutex<State>,
     status: Arc<Mutex<Status>>,
+    /// The other nodes, once this one serves them.
+    peers: OnceLock<Arc<Peers>>,
     /// Closes once the writing thread has written everything.
     written: Mutex<Option<oneshot::Receiver<()>>>,
 }
@@ -126,6 +130,7 @@ impl Node {
                 collector: Some(collector),
             }),
             status,
+            peers: OnceLock::new(),
             written: Mutex::new(Some(written)),
         });
         node.reconcile(&mut lock(&node.state));
@@ -151,6 +156,37 @@ impl Node {
     /// the cluster: nothing is reconciled.
     pub(crate) fn with_store<T>(&self, change: impl FnOnce(&mut Store) -> T) -> T {
         change(&mut lock(&self.state).store)
+    }
+
+    pub(crate) fn set_peers(&self, peers: Arc<Peers>) {
+        // A node serves its peers once.
+        let _ = self.peers.set(peers);
+    }
+
+    /// Sends the others what was written here after `clock`, waiting for them a
+    /// moment. Returns those which did not confirm.
+    pub(crate) async fn replicate(&self, clock: u64) -> Vec<Missing> {
+        let Some(peers) = self.peers.get() else {
+            return Vec::new();
+        };
+        match self.read(|store| store.written_since(clock)) {
+            Ok(objects) if !objects.is_empty() => peers.push(objects).await,
+            Ok(_) => Vec::new(),
+            // The synchronisation will try again, and fail there too.
+            Err(error) => {
+                eprintln!("cannot replicate: {error}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Takes what another node holds, saves it and collects accordingly.
+    pub(crate) fn merge(&self, objects: Vec<Object>) -> Result<(), StoreError> {
+        let mut state = lock(&self.state);
+        if state.store.merge(objects)? {
+            self.reconcile(&mut state);
+        }
+        Ok(())
     }
 
     /// The current configuration, secrets included.

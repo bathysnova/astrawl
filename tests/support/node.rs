@@ -1,7 +1,7 @@
 //! A node served in the test process, and a client of its API.
 
 use astrawl::api::{self, Answer, Client, Identity};
-use astrawl::cluster;
+use astrawl::cluster::{self, JoinToken, Joiner};
 use astrawl::identity;
 use astrawl::node::Node;
 use axum::http::{HeaderName, Method, StatusCode};
@@ -12,6 +12,17 @@ use tokio::task::JoinHandle;
 
 use super::directory::Directory;
 use super::soon;
+
+/// How a test node listens for other nodes.
+#[derive(Clone, Copy)]
+enum Listen<'a> {
+    Never,
+    /// As the first node of a cluster, under this name.
+    New(&'a str),
+    Joining(&'a str, &'a JoinToken),
+    /// As before a restart.
+    Again(std::net::SocketAddr),
+}
 
 pub struct TestNode {
     pub directory: Directory,
@@ -26,27 +37,47 @@ pub struct TestNode {
 impl TestNode {
     /// Starts a new node on a free port, discarding what it collects.
     pub async fn start() -> Self {
-        Self::start_in(Directory::new(), None).await
+        Self::start_in(Directory::new(), Listen::Never).await
     }
 
-    /// Same, also listening for other nodes under this name.
+    /// A node which joins the cluster of `token` under this name.
+    pub async fn join(name: &str, token: &JoinToken) -> Self {
+        let directory = Directory::new();
+        Self::start_in(directory, Listen::Joining(name, token)).await
+    }
+
+    /// Same as [`TestNode::start`], also listening for other nodes under this name.
     pub async fn start_listening(name: &str) -> Self {
-        Self::start_in(Directory::new(), Some(name)).await
+        Self::start_in(Directory::new(), Listen::New(name)).await
     }
 
-    async fn start_in(directory: Directory, name: Option<&str>) -> Self {
+    async fn start_in(directory: Directory, listen: Listen<'_>) -> Self {
         let mut store = directory.open();
-        if let Some(name) = name {
-            identity::local_node(&store, Some(name)).expect("local node");
-        }
-        let identity = Identity::load_or_create(&mut store, &[], None).expect("identity");
-        let members = match name {
-            Some(_) => Some(TcpListener::bind("127.0.0.1:0").await.expect("bind")),
+        let address = match listen {
+            Listen::Never => None,
+            Listen::New(_) | Listen::Joining(..) => Some("127.0.0.1:0".to_owned()),
+            Listen::Again(address) => Some(address.to_string()),
+        };
+        let members = match address {
+            Some(address) => Some(TcpListener::bind(address).await.expect("bind")),
             None => None,
         };
         let cluster = members
             .as_ref()
             .map(|listener| listener.local_addr().expect("address"));
+        if let Listen::New(name) | Listen::Joining(name, _) = listen {
+            let local = identity::local_node(&store, Some(name)).expect("local node");
+            if let Listen::Joining(_, token) = listen {
+                let joiner = Joiner {
+                    node_id: local.id,
+                    name: local.name,
+                    address: cluster.expect("listening").to_string(),
+                };
+                let joined = cluster::join(&mut store, token, None, &joiner).await;
+                joined.expect("join");
+            }
+        }
+        let identity = Identity::load_or_create(&mut store, &[], None).expect("identity");
         if let Some(cluster) = cluster {
             cluster::register(&mut store, &identity, &cluster.to_string()).expect("registered");
         }
@@ -92,7 +123,15 @@ impl TestNode {
 
     /// Stops the node and starts it again on the same directory.
     pub async fn restart(self) -> Self {
-        Self::start_in(self.stop().await, None).await
+        let listen = self.cluster.map_or(Listen::Never, Listen::Again);
+        Self::start_in(self.stop().await, listen).await
+    }
+
+    /// The directory of a stopped listening node, to be started again at the
+    /// address the others know.
+    pub async fn start_again(directory: Directory, address: &str) -> Self {
+        let address = address.parse().expect("address");
+        Self::start_in(directory, Listen::Again(address)).await
     }
 
     /// The `host:port` of its API.

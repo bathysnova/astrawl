@@ -36,11 +36,12 @@ use tokio::sync::oneshot;
 use tokio::task::JoinError;
 use tokio::time::sleep;
 
+use crate::cluster::Missing;
 use crate::config::{Name, Object, Output, Settings, SubscriptionList, Target};
 use crate::defaults;
 use crate::duration::nanos;
 use crate::node::Node;
-use crate::store::StoreError;
+use crate::store::{StoreError, Version};
 
 pub use crate::identity::{CA_FILE, Identity, TOKEN_FILE};
 pub use client::{Answer, Client};
@@ -55,11 +56,10 @@ pub async fn serve(
 ) -> io::Result<()> {
     let listener = security::TlsListener::new(listener, identity)?;
     let (stopping, stopped) = oneshot::channel();
-    let server =
-        axum::serve(listener, router(node, &identity.token)).with_graceful_shutdown(async move {
-            shutdown.await;
-            let _ = stopping.send(());
-        });
+    let server = axum::serve(listener, router(node)).with_graceful_shutdown(async move {
+        shutdown.await;
+        let _ = stopping.send(());
+    });
     tokio::select! {
         served = server.into_future() => served,
         // A client which never finishes its request must not hold the node.
@@ -73,7 +73,7 @@ pub async fn serve(
     }
 }
 
-fn router(node: Arc<Node>, token: &str) -> Router {
+fn router(node: Arc<Node>) -> Router {
     let router = Router::new()
         .route("/v1/status", get(status))
         .route("/v1/targets/{name}/resolved", get(resolved));
@@ -82,17 +82,19 @@ fn router(node: Arc<Node>, token: &str) -> Router {
     let router = objects::<SubscriptionList>(router);
     let router = objects::<Output>(router);
     let router = cluster::routes(router);
-    let authorization: Arc<str> = format!("Bearer {token}").into();
     router
         .fallback(|| async { ApiError::not_found("no such resource") })
         // Covers the fallback too: nothing answers without the token.
-        .layer(middleware::from_fn_with_state(authorization, authenticate))
+        .layer(middleware::from_fn_with_state(node.clone(), authenticate))
         .with_state(node)
 }
 
-async fn authenticate(State(expected): State<Arc<str>>, request: Request, next: Next) -> Response {
+async fn authenticate(State(node): State<Arc<Node>>, request: Request, next: Next) -> Response {
+    // Read each time: it can be replaced, here or on another node.
+    let token = node.read(|store| store.cluster().map(|c| c.api_token.clone()));
+    let expected = token.map(|token| format!("Bearer {token}"));
     let given = request.headers().get(header::AUTHORIZATION);
-    let allowed = given.is_some_and(|given| {
+    let allowed = given.zip(expected).is_some_and(|(given, expected)| {
         // Does not leak through timing how much of the token is right.
         verify_slices_are_equal(given.as_bytes(), expected.as_bytes()).is_ok()
     });
@@ -148,8 +150,11 @@ async fn write<T: Object>(
 ) -> Result<Json<Value>, ApiError> {
     let Json(mut object) =
         body.map_err(|rejection| ApiError(StatusCode::BAD_REQUEST, rejection.body_text()))?;
-    let targets = blocking(move || {
-        node.update(|store, config| {
+    let writer = node.clone();
+    let (before, targets) = blocking(move || {
+        let mut before = 0;
+        let targets = writer.update(|store, config| {
+            before = store.clock();
             check_version(&headers, store.version::<T>(&name))?;
             let objects = T::all_mut(config);
             let old = objects.get_mut(&name).and_then(Object::settings_mut);
@@ -157,20 +162,29 @@ async fn write<T: Object>(
                 new.restore_secrets(old);
             }
             objects.insert(name, object);
-            Ok(())
-        })
+            Ok::<_, ApiError>(())
+        })?;
+        Ok((before, targets))
     })
     .await?;
-    Ok(Json(json!({ "targets": targets })))
+    let mut answer = json!({ "targets": targets });
+    let missing = node.replicate(before).await;
+    if !missing.is_empty() {
+        answer["missing"] = json!(missing);
+    }
+    Ok(Json(answer))
 }
 
 async fn delete<T: Object>(
     State(node): State<Arc<Node>>,
     Path(name): Path<Name>,
     headers: HeaderMap,
-) -> Result<StatusCode, ApiError> {
-    blocking(move || {
-        node.update(|store, config| {
+) -> Result<Response, ApiError> {
+    let writer = node.clone();
+    let before = blocking(move || {
+        let mut before = 0;
+        writer.update(|store, config| {
+            before = store.clock();
             check_version(&headers, store.version::<T>(&name))?;
             if !T::all(config).contains_key(&name) {
                 return Err(ApiError::not_found("no such object"));
@@ -181,10 +195,21 @@ async fn delete<T: Object>(
             }
             T::all_mut(config).remove(&name);
             Ok(())
-        })
+        })?;
+        Ok(before)
     })
     .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(confirmed(node.replicate(before).await))
+}
+
+/// The answer to a change which returns nothing: empty, unless some nodes did
+/// not confirm it.
+fn confirmed(missing: Vec<Missing>) -> Response {
+    if missing.is_empty() {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        Json(json!({ "missing": missing })).into_response()
+    }
 }
 
 /// Why an object cannot be removed yet.
@@ -199,13 +224,13 @@ fn in_use(label: &str, name: &str, users: &[String]) -> ApiError {
 }
 
 /// How a version is written in `ETag`, `If-Match` and `If-None-Match`.
-fn etag(version: u64) -> String {
+fn etag(version: Version) -> String {
     format!("\"{version}\"")
 }
 
 /// Refuses a write on an object which is not at the version its headers want.
 /// `*` stands for any existing object.
-fn check_version(headers: &HeaderMap, version: Option<u64>) -> Result<(), ApiError> {
+fn check_version(headers: &HeaderMap, version: Option<Version>) -> Result<(), ApiError> {
     let current = version.map(etag);
     let matches = |name| {
         let wanted = headers.get(name)?;

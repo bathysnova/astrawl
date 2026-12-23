@@ -142,3 +142,130 @@ async fn a_node_which_does_not_listen_gives_no_token() {
 
     assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
 }
+
+/// Waits until the object at `path` of the node is, or is not, there.
+async fn wait_until(node: &TestNode, path: &str, there: bool) {
+    soon(async {
+        while (node.get(path).await.0 == StatusCode::OK) != there {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
+async fn add_output(node: &TestNode, name: &str) -> serde_json::Value {
+    let (status, body) = node
+        .put(&format!("/v1/outputs/{name}"), json!("stdout"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn a_write_on_any_node_is_on_the_others_when_it_answers() {
+    let first = TestNode::start_listening("first").await;
+    let (_, token) = token(&first).await;
+    let second = TestNode::join("second", &token).await;
+
+    let body = add_output(&first, "one").await;
+    assert_eq!(body.get("missing"), None, "{body}");
+    assert_eq!(second.get("/v1/outputs/one").await.0, StatusCode::OK);
+    add_output(&second, "two").await;
+    assert_eq!(first.get("/v1/outputs/two").await.0, StatusCode::OK);
+
+    let (status, body) = second.delete("/v1/outputs/one").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(first.get("/v1/outputs/one").await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_version_read_on_one_node_holds_on_another() {
+    let first = TestNode::start_listening("first").await;
+    let (_, token) = token(&first).await;
+    let second = TestNode::join("second", &token).await;
+    add_output(&first, "one").await;
+    let read = first
+        .send(&first.token, Method::GET, "/v1/outputs/one", &[], None)
+        .await;
+    let etag = read.etag.expect("a version");
+
+    let current = [(axum::http::header::IF_MATCH, etag.as_str())];
+    let answer = second
+        .send(
+            &second.token,
+            Method::DELETE,
+            "/v1/outputs/one",
+            &current,
+            None,
+        )
+        .await;
+
+    assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.body);
+}
+
+#[tokio::test]
+async fn nodes_admitted_by_different_members_get_to_know_each_other() {
+    let first = TestNode::start_listening("first").await;
+    let (_, token) = token(&first).await;
+    let second = TestNode::join("second", &token).await;
+    let (_, later) = self::token(&second).await;
+
+    let third = TestNode::join("third", &later).await;
+    add_output(&third, "from-third").await;
+
+    wait_until(&first, "/v1/outputs/from-third", true).await;
+    wait_until(&second, "/v1/outputs/from-third", true).await;
+    let (_, nodes) = first.get("/v1/nodes").await;
+    assert_eq!(nodes.as_object().expect("nodes").len(), 3, "{nodes}");
+}
+
+#[tokio::test]
+async fn a_node_which_was_away_is_reported_and_catches_up() {
+    let first = TestNode::start_listening("first").await;
+    let (_, token) = token(&first).await;
+    let second = TestNode::join("second", &token).await;
+    add_output(&first, "before").await;
+    let address = second.cluster_address();
+    let directory = second.stop().await;
+
+    let body = add_output(&first, "meanwhile").await;
+    let (status, _) = first.delete("/v1/outputs/before").await;
+    let second = TestNode::start_again(directory, &address).await;
+
+    assert_eq!(body["missing"][0]["node"], "second", "{body}");
+    assert_eq!(status, StatusCode::OK);
+    wait_until(&second, "/v1/outputs/meanwhile", true).await;
+    wait_until(&second, "/v1/outputs/before", false).await;
+    // Waited for again, now that it was heard.
+    let body = add_output(&first, "after").await;
+    assert_eq!(body.get("missing"), None, "{body}");
+}
+
+#[tokio::test]
+async fn a_replaced_api_token_is_replaced_everywhere() {
+    let first = TestNode::start_listening("first").await;
+    let (_, token) = token(&first).await;
+    let second = TestNode::join("second", &token).await;
+
+    let answer = first
+        .send(
+            &first.token,
+            Method::POST,
+            "/v1/api-token",
+            &[],
+            Some(json!({})),
+        )
+        .await;
+
+    assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.body);
+    let old = second
+        .send(&second.token, Method::GET, "/v1/outputs", &[], None)
+        .await;
+    assert_eq!(old.status, StatusCode::UNAUTHORIZED);
+    let renewed = fs::read_to_string(second.directory.0.join("token")).expect("token");
+    assert_ne!(renewed, second.token);
+    let new = second
+        .send(&renewed, Method::GET, "/v1/outputs", &[], None)
+        .await;
+    assert_eq!(new.status, StatusCode::OK);
+}

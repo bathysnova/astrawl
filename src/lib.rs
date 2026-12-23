@@ -15,6 +15,8 @@ pub mod path;
 pub mod proto;
 pub mod reconcile;
 pub mod store;
+#[cfg(test)]
+mod testing;
 pub mod time;
 
 /// Any error of the crate, for callers which only report it.

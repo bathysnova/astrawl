@@ -1,6 +1,6 @@
 # Cluster design
 
-Status: proposal. Only step 1 (clean stop) is implemented.
+Status: proposal. Only the clean stop and the node identity are implemented.
 
 A cluster is a set of Astrawl nodes sharing one configuration and dividing the
 targets among themselves. There is no leader, no quorum and no external service.

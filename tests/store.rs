@@ -237,11 +237,11 @@ fn a_directory_has_a_single_user() {
 fn another_format_is_refused() {
     let directory = Directory::new();
     filled(&directory);
-    directory.edit(|saved| saved["format"] = 3.into());
+    directory.edit(|saved| saved["format"] = 2.into());
 
     let result = directory.try_open();
 
-    assert!(matches!(result, Err(StoreError::UnsupportedFormat(3))));
+    assert!(matches!(result, Err(StoreError::UnsupportedFormat(2))));
 }
 
 #[test]

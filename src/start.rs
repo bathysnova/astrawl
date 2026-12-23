@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use astrawl::BoxError;
-use astrawl::api::{self, CERTIFICATE_FILE, Identity, TOKEN_FILE};
+use astrawl::api::{self, CA_FILE, Identity, TOKEN_FILE};
 use astrawl::node::Node;
 use astrawl::store::Store;
 use astrawl::{defaults, duration};
@@ -30,8 +30,8 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = defaults::API_LISTEN, value_parser = listen_address)]
     listen: SocketAddr,
 
-    /// Another name or IP address of this node, for the API certificate
-    /// generated at first start (repeatable)
+    /// Another name or IP address of this node, for its certificate
+    /// (repeatable); the last ones given are kept
     #[arg(long = "name")]
     names: Vec<String>,
 
@@ -51,8 +51,7 @@ pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
     }
     let first_start = !Store::exists(&args.data_dir);
     let mut store = Store::open(&args.data_dir, args.key_file.as_deref())?;
-    store.initialize()?;
-    let identity = Identity::load_or_create(&store, &args.names)?;
+    let identity = Identity::load_or_create(&mut store, &args.names)?;
     let listener = TcpListener::bind(args.listen)
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", args.listen))?;
@@ -63,7 +62,7 @@ pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
     eprintln!("node ready: API on https://{address}, data in {directory}");
     if first_start {
         eprintln!(
-            "to manage it from another machine, take {CERTIFICATE_FILE} and {TOKEN_FILE} \
+            "to manage it from another machine, take {CA_FILE} and {TOKEN_FILE} \
              from there"
         );
     }

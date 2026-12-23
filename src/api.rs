@@ -41,8 +41,8 @@ use crate::duration::nanos;
 use crate::node::Node;
 use crate::store::StoreError;
 
+pub use crate::identity::{CA_FILE, Identity, TOKEN_FILE};
 pub use client::{Answer, Client};
-pub use security::{CERTIFICATE_FILE, Identity, TOKEN_FILE};
 
 /// Serves the API until `shutdown` completes, then for the requests in progress,
 /// which get [`defaults::API_SHUTDOWN_TIMEOUT`] to end.

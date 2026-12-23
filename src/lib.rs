@@ -7,6 +7,7 @@ pub mod config;
 pub mod connect;
 pub mod defaults;
 pub mod duration;
+mod identity;
 pub mod node;
 pub mod output;
 pub mod path;

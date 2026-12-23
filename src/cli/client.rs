@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use astrawl::BoxError;
-use astrawl::api::{Answer, CERTIFICATE_FILE, Client, TOKEN_FILE};
+use astrawl::api::{Answer, CA_FILE, Client, TOKEN_FILE};
 use astrawl::defaults;
 use hyper::header::HeaderName;
 use hyper::{Method, StatusCode};
@@ -26,7 +26,7 @@ pub(crate) struct ApiFlags {
     #[arg(long, global = true, env = "ASTRAWL_SERVER")]
     server: Option<String>,
 
-    /// Certificate of the node [default: `api.crt` in the data directory]
+    /// CA certificate of the cluster [default: `ca.crt` in the data directory]
     #[arg(long, global = true)]
     ca: Option<PathBuf>,
 
@@ -54,7 +54,7 @@ impl Node {
             .unwrap_or_else(|| defaults::API_LISTEN.to_string());
         let local = |file: &str| flags.data_dir.join(file);
         let hint = "on another machine than the node, use --server, --ca and --token-file";
-        let ca = flags.ca.clone().unwrap_or_else(|| local(CERTIFICATE_FILE));
+        let ca = flags.ca.clone().unwrap_or_else(|| local(CA_FILE));
         if flags.ca.is_none() && matches!(ca.try_exists(), Ok(false)) {
             let directory = flags.data_dir.display();
             return Err(format!(

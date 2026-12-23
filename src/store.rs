@@ -20,11 +20,12 @@ use crate::config::{
     Config, Name, Object, Output, Problem, Secret, Settings, SubscriptionList, Target,
     is_valid_name,
 };
+use crate::identity::Cluster;
 use crate::time::now_millis;
 use crypto::Key;
 
 /// Version of the layout of `config.json`.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 const CONFIG_FILE: &str = "config.json";
 const KEY_FILE: &str = "key";
@@ -50,10 +51,21 @@ type Objects<T> = BTreeMap<Name, Versioned<T>>;
 /// Versions by kind, as [`Object::PATH`], then name. Removed objects keep one.
 type Versions = BTreeMap<(&'static str, Name), u64>;
 
+/// [`Cluster`] as saved.
+#[derive(Serialize, Deserialize)]
+struct SavedCluster {
+    ca_certificate: String,
+    ca_key: Secret,
+    api_token: Secret,
+}
+
 /// The layout of `config.json`.
 #[derive(Serialize, Deserialize)]
 struct Document {
     format: u32,
+    /// Absent until [`Store::initialize`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster: Option<Versioned<SavedCluster>>,
     templates: Objects<Settings>,
     targets: Objects<Target>,
     subscription_lists: Objects<SubscriptionList>,
@@ -73,6 +85,7 @@ impl Document {
         }
         Self {
             format: FORMAT,
+            cluster: None,
             templates: saved(config, versions),
             targets: saved(config, versions),
             subscription_lists: saved(config, versions),
@@ -202,6 +215,8 @@ pub struct Store {
     /// What is wrong with `config`.
     problems: Vec<Problem>,
     versions: Versions,
+    /// Not part of the configuration: it has its own rules. With its version.
+    cluster: Option<(u64, Cluster)>,
     /// Locked as long as it is open.
     _lock: File,
 }
@@ -240,6 +255,28 @@ impl Store {
             None => return Err(StoreError::MissingKey(key_path)),
         };
         warn_if_exposed(&key_path);
+        let mut saved = saved;
+        let cluster = saved.as_mut().and_then(|document| document.cluster.take());
+        let cluster = cluster
+            .and_then(|Versioned { version, value }| value.map(|value| (version, value)))
+            .map(|(version, saved)| {
+                let open = |field: &str, secret: &Secret| {
+                    let place = format!("cluster/{field}");
+                    let Some(sealed) = secret.sealed() else {
+                        let reason =
+                            format!("{place} is in clear: this file is not edited by hand");
+                        return Err(StoreError::Corrupted(config_path.clone(), reason));
+                    };
+                    key.open(&place, sealed)
+                };
+                let cluster = Cluster {
+                    ca_key: open("ca_key", &saved.ca_key)?,
+                    api_token: open("api_token", &saved.api_token)?,
+                    ca_certificate: saved.ca_certificate,
+                };
+                Ok::<_, StoreError>((version, cluster))
+            })
+            .transpose()?;
         let (mut config, versions) = saved.map(Document::load).unwrap_or_default();
         each_secret(&mut config, |place, secret| {
             let Some(sealed) = secret.sealed() else {
@@ -256,6 +293,7 @@ impl Store {
             problems: config.problems(),
             config: Arc::new(config),
             versions,
+            cluster,
             _lock: lock,
         })
     }
@@ -265,12 +303,23 @@ impl Store {
         directory.join(CONFIG_FILE).exists()
     }
 
-    /// Writes the configuration, even empty, if the directory has none yet.
+    /// Writes the configuration, even empty, if the directory has none yet, and
+    /// creates the CA and token of the cluster if it has none.
     pub fn initialize(&mut self) -> Result<(), StoreError> {
-        if Self::exists(&self.directory) {
+        if self.cluster.is_some() {
             return Ok(());
         }
-        self.save(&self.config, &self.versions)
+        self.cluster = Some((now_millis(), Cluster::generate()?));
+        let saved = self.save(&self.config, &self.versions);
+        if saved.is_err() {
+            self.cluster = None;
+        }
+        saved
+    }
+
+    /// What the nodes of the cluster share, once initialized.
+    pub(crate) fn cluster(&self) -> Option<&Cluster> {
+        self.cluster.as_ref().map(|(_, cluster)| cluster)
     }
 
     /// Reads a file of the data directory, if it exists.
@@ -379,7 +428,23 @@ impl Store {
             Ok(())
         })?;
         let path = self.directory.join(CONFIG_FILE);
-        let bytes = serde_json::to_vec_pretty(&Document::new(&sealed, versions))
+        let mut document = Document::new(&sealed, versions);
+        if let Some((version, cluster)) = &self.cluster {
+            let seal = |field: &str, clear: &str| {
+                let sealed = self.key.seal(&format!("cluster/{field}"), clear)?;
+                Ok::<_, StoreError>(Secret::from_sealed(sealed))
+            };
+            let value = SavedCluster {
+                ca_certificate: cluster.ca_certificate.clone(),
+                ca_key: seal("ca_key", &cluster.ca_key)?,
+                api_token: seal("api_token", &cluster.api_token)?,
+            };
+            document.cluster = Some(Versioned {
+                version: *version,
+                value: Some(value),
+            });
+        }
+        let bytes = serde_json::to_vec_pretty(&document)
             .map_err(|e| StoreError::Corrupted(path.clone(), e.to_string()))?;
         write_atomically(&path, &bytes).map_err(|e| StoreError::Io(path, e))
     }

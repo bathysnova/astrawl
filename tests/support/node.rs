@@ -27,13 +27,13 @@ impl TestNode {
     }
 
     async fn start_in(directory: Directory) -> Self {
-        let store = directory.open();
-        let identity = Identity::load_or_create(&store, &[]).expect("identity");
+        let mut store = directory.open();
+        let identity = Identity::load_or_create(&mut store, &[]).expect("identity");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         let (node, _) = Node::start(store, std::io::sink());
         let (stop, stopped) = oneshot::channel::<()>();
-        let (token, certificate) = (identity.token.clone(), identity.certificate.clone());
+        let (token, certificate) = (identity.token.clone(), identity.authority.clone());
         let server = tokio::spawn(async move {
             let stop = async {
                 let _ = stopped.await;
@@ -61,7 +61,7 @@ impl TestNode {
         self.address.to_string()
     }
 
-    /// The certificate of its API, in PEM.
+    /// The CA certificate of its cluster, in PEM.
     pub fn certificate(&self) -> &str {
         &self.certificate
     }

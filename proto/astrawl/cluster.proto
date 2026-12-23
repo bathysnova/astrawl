@@ -1,0 +1,40 @@
+// Messages between the nodes of a cluster. The design is in docs/cluster.md.
+syntax = "proto3";
+
+package astrawl.cluster.v1;
+
+service Cluster {
+  // The only call accepted without a certificate: it takes a join token.
+  rpc Join(JoinRequest) returns (JoinResponse);
+}
+
+message Key {
+  string kind = 1;
+  string name = 2;
+}
+
+message Object {
+  Key key = 1;
+  uint64 version = 2;
+  // JSON as in config.json, with empty secrets. Absent once removed.
+  optional string value = 3;
+  // By field, in clear: only ever sent inside TLS, never logged.
+  map<string, string> secrets = 4;
+}
+
+message JoinRequest {
+  bytes secret = 1;
+  bytes node_id = 2;
+  string name = 3;
+  // Where other nodes reach this one, as host:port.
+  string address = 4;
+  uint32 min_level = 5;
+  uint32 max_level = 6;
+  string software = 7;
+  // Milliseconds since the Unix epoch, to compare clocks.
+  uint64 now = 8;
+}
+
+message JoinResponse {
+  repeated Object objects = 1;
+}

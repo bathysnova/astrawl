@@ -1,6 +1,8 @@
 //! A node served in the test process, and a client of its API.
 
 use astrawl::api::{self, Answer, Client, Identity};
+use astrawl::cluster;
+use astrawl::identity;
 use astrawl::node::Node;
 use axum::http::{HeaderName, Method, StatusCode};
 use serde_json::Value;
@@ -16,6 +18,7 @@ pub struct TestNode {
     pub token: String,
     certificate: String,
     address: std::net::SocketAddr,
+    cluster: Option<std::net::SocketAddr>,
     stop: oneshot::Sender<()>,
     server: JoinHandle<()>,
 }
@@ -23,12 +26,30 @@ pub struct TestNode {
 impl TestNode {
     /// Starts a new node on a free port, discarding what it collects.
     pub async fn start() -> Self {
-        Self::start_in(Directory::new()).await
+        Self::start_in(Directory::new(), None).await
     }
 
-    async fn start_in(directory: Directory) -> Self {
+    /// Same, also listening for other nodes under this name.
+    pub async fn start_listening(name: &str) -> Self {
+        Self::start_in(Directory::new(), Some(name)).await
+    }
+
+    async fn start_in(directory: Directory, name: Option<&str>) -> Self {
         let mut store = directory.open();
-        let identity = Identity::load_or_create(&mut store, &[]).expect("identity");
+        if let Some(name) = name {
+            identity::local_node(&store, Some(name)).expect("local node");
+        }
+        let identity = Identity::load_or_create(&mut store, &[], None).expect("identity");
+        let members = match name {
+            Some(_) => Some(TcpListener::bind("127.0.0.1:0").await.expect("bind")),
+            None => None,
+        };
+        let cluster = members
+            .as_ref()
+            .map(|listener| listener.local_addr().expect("address"));
+        if let Some(cluster) = cluster {
+            cluster::register(&mut store, &identity, &cluster.to_string()).expect("registered");
+        }
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         let (node, _) = Node::start(store, std::io::sink());
@@ -38,14 +59,32 @@ impl TestNode {
             let stop = async {
                 let _ = stopped.await;
             };
-            let served = api::serve(listener, &identity, node, stop).await;
-            served.expect("serve");
+            let (closing, closed) = oneshot::channel::<()>();
+            let stop = async {
+                stop.await;
+                let _ = closing.send(());
+            };
+            let others = async {
+                match members {
+                    Some(listener) => {
+                        let closed = async {
+                            let _ = closed.await;
+                        };
+                        cluster::serve(listener, &identity, node.clone(), closed).await
+                    }
+                    None => Ok(()),
+                }
+            };
+            let served = tokio::join!(api::serve(listener, &identity, node.clone(), stop), others);
+            served.0.expect("serve");
+            served.1.expect("serve the cluster");
         });
         Self {
             directory,
             token,
             certificate,
             address,
+            cluster,
             stop,
             server,
         }
@@ -53,12 +92,17 @@ impl TestNode {
 
     /// Stops the node and starts it again on the same directory.
     pub async fn restart(self) -> Self {
-        Self::start_in(self.stop().await).await
+        Self::start_in(self.stop().await, None).await
     }
 
     /// The `host:port` of its API.
     pub fn address(&self) -> String {
         self.address.to_string()
+    }
+
+    /// The `host:port` other nodes reach it at.
+    pub fn cluster_address(&self) -> String {
+        self.cluster.expect("a listening node").to_string()
     }
 
     /// The CA certificate of its cluster, in PEM.

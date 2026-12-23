@@ -14,6 +14,7 @@
 //! answers `{"targets": n}`, the number of targets it changed the behaviour of.
 
 mod client;
+mod cluster;
 mod security;
 
 use std::collections::BTreeMap;
@@ -80,6 +81,7 @@ fn router(node: Arc<Node>, token: &str) -> Router {
     let router = objects::<Target>(router);
     let router = objects::<SubscriptionList>(router);
     let router = objects::<Output>(router);
+    let router = cluster::routes(router);
     let authorization: Arc<str> = format!("Bearer {token}").into();
     router
         .fallback(|| async { ApiError::not_found("no such resource") })

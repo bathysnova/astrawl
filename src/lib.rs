@@ -2,12 +2,13 @@
 
 pub mod api;
 mod backoff;
+pub mod cluster;
 pub mod collect;
 pub mod config;
 pub mod connect;
 pub mod defaults;
 pub mod duration;
-mod identity;
+pub mod identity;
 pub mod node;
 pub mod output;
 pub mod path;

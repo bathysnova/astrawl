@@ -1,15 +1,17 @@
 //! Who the cluster and the node are: the cluster CA and API token, replicated
 //! one day, and the key and certificate of this node, which stay here.
 
-use aws_lc_rs::rand;
+use aws_lc_rs::{digest, rand};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
+    KeyUsagePurpose, PublicKeyData,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::cluster;
+use crate::config::is_valid_name;
 use crate::defaults;
 use crate::store::{Store, StoreError};
 
@@ -66,9 +68,65 @@ struct NodeFile {
     format: u32,
     /// Sealed with the key of the node. It never changes, nor leaves the node.
     key: String,
+    /// For people.
+    #[serde(default)]
+    name: String,
     /// Other names and addresses the certificate is valid for.
     names: Vec<String>,
+    /// Where the others reach the node, which the certificate covers too.
+    #[serde(default)]
+    advertised: String,
+    /// Empty until the node belongs to a cluster.
     certificate: String,
+}
+
+/// Who a node is, whatever cluster it belongs to.
+pub struct LocalNode {
+    /// Derived from its public key, so that it cannot be claimed without it.
+    pub id: String,
+    /// For people.
+    pub name: String,
+}
+
+/// Reads who this node is, creating its key if it has none. `name` renames it.
+pub fn local_node(store: &Store, name: Option<&str>) -> Result<LocalNode, StoreError> {
+    let node = read_node(store)?;
+    let key = match &node {
+        Some(node) => store.unseal(&node.key)?,
+        None => KeyPair::generate().map_err(failed)?.serialize_pem(),
+    };
+    let public = KeyPair::from_pem(&key)
+        .map_err(failed)?
+        .subject_public_key_info();
+    let id = cluster::hex(&digest::digest(&digest::SHA256, &public).as_ref()[..16]);
+    let saved = node.as_ref().map(|node| node.name.as_str());
+    let name = match name.or(saved.filter(|name| !name.is_empty())) {
+        Some(name) => name.to_owned(),
+        None => format!("node-{}", &id[..6]),
+    };
+    if !is_valid_name(&name) {
+        return Err(StoreError::InvalidName(name));
+    }
+    if saved != Some(&name) {
+        let node = match node {
+            Some(node) => NodeFile {
+                name: name.clone(),
+                // Signed again, with all a certificate holds now.
+                certificate: String::new(),
+                ..node
+            },
+            None => NodeFile {
+                format: NODE_FORMAT,
+                key: store.seal(&key)?,
+                name: name.clone(),
+                names: Vec::new(),
+                advertised: String::new(),
+                certificate: String::new(),
+            },
+        };
+        write_node(store, &node)?;
+    }
+    Ok(LocalNode { id, name })
 }
 
 /// What the node presents, and what it asks from clients of its API.
@@ -80,41 +138,52 @@ pub struct Identity {
     pub(crate) key: String,
     /// Clients send it as `Authorization: Bearer <token>`.
     pub token: String,
+    /// Who the node is.
+    pub node_id: String,
+    /// Its name, for people.
+    pub node_name: String,
 }
 
 impl Identity {
     /// Reads the identity of a node, creating the configuration and whatever is
     /// missing, and writes the files local clients use.
     ///
-    /// The certificate is valid for the local machine and for `names`. It is
-    /// signed again if other names are given, and kept if none are.
-    pub fn load_or_create(store: &mut Store, names: &[String]) -> Result<Self, StoreError> {
+    /// The certificate is valid for the local machine, `names` and `advertised`.
+    /// It is signed again when they change; no names keeps the previous ones.
+    pub fn load_or_create(
+        store: &mut Store,
+        names: &[String],
+        advertised: Option<&str>,
+    ) -> Result<Self, StoreError> {
         store.initialize()?;
+        let local = local_node(store, None)?;
+        let Some(mut node) = read_node(store)? else {
+            return Err(StoreError::Corrupted(
+                NODE_FILE.into(),
+                "missing".to_owned(),
+            ));
+        };
         let Some(cluster) = store.cluster() else {
             return Err(StoreError::Corrupted(
                 NODE_FILE.into(),
                 "the configuration has no cluster".to_owned(),
             ));
         };
-        let node = match read_node(store)? {
-            Some(node) if names.is_empty() || node.names == names => node,
-            known => {
-                let key = match &known {
-                    Some(node) => store.unseal(&node.key)?,
-                    None => KeyPair::generate().map_err(failed)?.serialize_pem(),
-                };
-                let node = NodeFile {
-                    format: NODE_FORMAT,
-                    certificate: certify(cluster, &key, names)?,
-                    key: store.seal(&key)?,
-                    names: names.to_vec(),
-                };
-                let text = serde_json::to_string_pretty(&node)
-                    .map_err(|e| StoreError::Corrupted(NODE_FILE.into(), e.to_string()))?;
-                store.write_file(NODE_FILE, &text)?;
-                node
-            }
+        let key = store.unseal(&node.key)?;
+        let names = if names.is_empty() {
+            node.names.clone()
+        } else {
+            names.to_vec()
         };
+        let advertised = advertised.unwrap_or_default();
+        if node.certificate.is_empty() || node.names != names || node.advertised != advertised {
+            let mut all = names.clone();
+            all.extend((!advertised.is_empty()).then(|| advertised.to_owned()));
+            node.certificate = certify(cluster, &key, &all)?;
+            node.names = names;
+            node.advertised = advertised.to_owned();
+            write_node(store, &node)?;
+        }
         for (file, text) in [
             (CA_FILE, &cluster.ca_certificate),
             (TOKEN_FILE, &cluster.api_token),
@@ -126,10 +195,18 @@ impl Identity {
         Ok(Self {
             authority: cluster.ca_certificate.clone(),
             certificate: node.certificate,
-            key: store.unseal(&node.key)?,
+            key,
             token: cluster.api_token.clone(),
+            node_id: local.id,
+            node_name: local.name,
         })
     }
+}
+
+fn write_node(store: &Store, node: &NodeFile) -> Result<(), StoreError> {
+    let text = serde_json::to_string_pretty(node)
+        .map_err(|e| StoreError::Corrupted(NODE_FILE.into(), e.to_string()))?;
+    store.write_file(NODE_FILE, &text)
 }
 
 fn read_node(store: &Store) -> Result<Option<NodeFile>, StoreError> {
@@ -149,6 +226,7 @@ fn certify(cluster: &Cluster, key: &str, names: &[String]) -> Result<String, Sto
     let all: Vec<_> = defaults::API_NAMES
         .iter()
         .map(|&name| name.to_owned())
+        .chain([cluster::SERVER_NAME.to_owned()])
         .chain(names.iter().cloned())
         .collect();
     let mut params = CertificateParams::new(all).map_err(failed)?;

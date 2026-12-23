@@ -5,6 +5,8 @@
 //! key of the node. The file is not meant to be edited by hand.
 
 mod crypto;
+mod members;
+mod wire;
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -23,6 +25,8 @@ use crate::config::{
 use crate::identity::Cluster;
 use crate::time::now_millis;
 use crypto::Key;
+pub use members::Member;
+use members::{JoinTokens, Nodes};
 
 /// Version of the layout of `config.json`.
 const FORMAT: u32 = 3;
@@ -37,7 +41,7 @@ const FILE_PLACE: &str = "file";
 const SHOWN_PROBLEMS: usize = 10;
 
 /// An object, or the fact that it was removed.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Versioned<T> {
     /// Milliseconds since the Unix epoch of the last change, kept increasing
     /// even if the clock goes back.
@@ -70,6 +74,10 @@ struct Document {
     targets: Objects<Target>,
     subscription_lists: Objects<SubscriptionList>,
     outputs: Objects<Output>,
+    #[serde(default)]
+    nodes: Nodes,
+    #[serde(default)]
+    join_tokens: JoinTokens,
 }
 
 impl Document {
@@ -90,6 +98,8 @@ impl Document {
             targets: saved(config, versions),
             subscription_lists: saved(config, versions),
             outputs: saved(config, versions),
+            nodes: Nodes::new(),
+            join_tokens: JoinTokens::new(),
         }
     }
 
@@ -217,6 +227,8 @@ pub struct Store {
     versions: Versions,
     /// Not part of the configuration: it has its own rules. With its version.
     cluster: Option<(u64, Cluster)>,
+    nodes: Nodes,
+    join_tokens: JoinTokens,
     /// Locked as long as it is open.
     _lock: File,
 }
@@ -277,6 +289,13 @@ impl Store {
                 Ok::<_, StoreError>((version, cluster))
             })
             .transpose()?;
+        let (nodes, join_tokens) = saved
+            .as_mut()
+            .map(|document| {
+                let nodes = std::mem::take(&mut document.nodes);
+                (nodes, std::mem::take(&mut document.join_tokens))
+            })
+            .unwrap_or_default();
         let (mut config, versions) = saved.map(Document::load).unwrap_or_default();
         each_secret(&mut config, |place, secret| {
             let Some(sealed) = secret.sealed() else {
@@ -294,6 +313,8 @@ impl Store {
             config: Arc::new(config),
             versions,
             cluster,
+            nodes,
+            join_tokens,
             _lock: lock,
         })
     }
@@ -444,6 +465,8 @@ impl Store {
                 value: Some(value),
             });
         }
+        document.nodes = self.nodes.clone();
+        document.join_tokens = self.join_tokens.clone();
         let bytes = serde_json::to_vec_pretty(&document)
             .map_err(|e| StoreError::Corrupted(path.clone(), e.to_string()))?;
         write_atomically(&path, &bytes).map_err(|e| StoreError::Io(path, e))

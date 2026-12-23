@@ -108,6 +108,11 @@ impl Node {
         accept(self.send(Method::GET, path, &[], None).await?)
     }
 
+    /// Creates something the node names.
+    pub(crate) async fn post(&self, path: &str, body: &Value) -> Result<Value, BoxError> {
+        accept(self.send(Method::POST, path, &[], Some(body)).await?)
+    }
+
     /// Writes an object, as long as `headers` allow it.
     pub(crate) async fn put(
         &self,

@@ -12,3 +12,8 @@ pub mod gnmi {
 pub mod gnmi_ext {
     tonic::include_proto!("gnmi_ext");
 }
+
+/// What the nodes of a cluster say to each other.
+pub mod cluster {
+    tonic::include_proto!("astrawl.cluster.v1");
+}

@@ -99,3 +99,19 @@ pub const FINISH_READ: Duration = Duration::from_secs(1);
 /// Time a stopping node takes at most to write what it received. Fits in the
 /// 10 s Docker leaves before killing.
 pub const STOP_TIMEOUT: &str = "8s";
+
+/// Where the other nodes reach a node, when it listens for them.
+pub const CLUSTER_PORT: u16 = 7444;
+
+/// Largest message a node accepts from a caller it has not identified.
+pub const MAX_JOIN_REQUEST_SIZE: usize = 64 * 1024;
+
+/// Largest message between nodes: a joining one receives everything at once.
+pub const MAX_CLUSTER_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+
+/// Largest difference between the clocks of a joining node and of a member, as
+/// conflicts between changes are settled by time.
+pub const MAX_CLOCK_SKEW: Duration = Duration::from_secs(60);
+
+/// How long a join token is valid, unless asked otherwise.
+pub const JOIN_TOKEN_TTL: Duration = Duration::from_secs(3600);

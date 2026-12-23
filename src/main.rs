@@ -43,6 +43,10 @@ enum Command {
     Output(cli::OutputCommand),
     /// Show what is collected, and what fails
     Status(cli::StatusCommand),
+    /// Show the nodes of the cluster
+    Node(cli::NodeCommand),
+    /// Manage the tokens with which nodes join the cluster
+    JoinToken(cli::JoinTokenCommand),
 }
 
 #[tokio::main]
@@ -55,6 +59,8 @@ async fn main() -> ExitCode {
         Command::SubscriptionList(command) => cli::subscription_list(command).await,
         Command::Output(command) => cli::output(command).await,
         Command::Status(command) => cli::status(command).await,
+        Command::Node(command) => cli::node(command).await,
+        Command::JoinToken(command) => cli::join_token(command).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

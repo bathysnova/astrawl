@@ -15,7 +15,7 @@ fn file(directory: &Directory, name: &str) -> String {
 }
 
 fn load(directory: &Directory, names: &[String]) -> Identity {
-    Identity::load_or_create(&mut directory.open(), names).expect("identity")
+    Identity::load_or_create(&mut directory.open(), names, None).expect("identity")
 }
 
 fn node_certificate(directory: &Directory) -> Value {

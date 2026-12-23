@@ -147,6 +147,12 @@ impl Node {
         }
     }
 
+    /// Changes what is saved beside the configuration, such as the nodes of
+    /// the cluster: nothing is reconciled.
+    pub(crate) fn with_store<T>(&self, change: impl FnOnce(&mut Store) -> T) -> T {
+        change(&mut lock(&self.state).store)
+    }
+
     /// The current configuration, secrets included.
     pub fn config(&self) -> Arc<Config> {
         lock(&self.state).store.snapshot()

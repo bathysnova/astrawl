@@ -4,9 +4,9 @@ mod cli;
 mod start;
 mod subscribe;
 
-use std::error::Error;
 use std::process::ExitCode;
 
+use astrawl::BoxError;
 use astrawl::collect::describe;
 use clap::{Parser, Subcommand};
 
@@ -37,7 +37,7 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let result: Result<(), Box<dyn Error + Send + Sync>> = match Args::parse().command {
+    let result: Result<(), BoxError> = match Args::parse().command {
         Command::Start(args) => start::run(args).await,
         Command::Subscribe(args) => subscribe::run(*args).await,
         Command::Target(command) => cli::target(command).await,

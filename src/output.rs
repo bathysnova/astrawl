@@ -5,7 +5,8 @@ use std::io;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde_json::{Map, Value, json};
+use serde::Serialize;
+use serde_json::{Value, json};
 
 use crate::collect::TargetNotification;
 use crate::path;
@@ -23,53 +24,65 @@ pub fn write_json(out: &mut impl io::Write, item: &TargetNotification) -> io::Re
     let prefix = notification.prefix.as_ref();
 
     for deleted in &notification.delete {
-        let mut line = header(item, prefix, deleted);
-        line.insert("deleted".to_owned(), Value::Bool(true));
-        writeln!(out, "{}", Value::Object(line))?;
+        write_line(out, item, prefix, deleted, None)?;
     }
     for update in &notification.update {
         let Some(updated) = &update.path else {
             continue;
         };
-        let mut line = header(item, prefix, updated);
-        line.insert("value".to_owned(), update_value(update));
-        writeln!(out, "{}", Value::Object(line))?;
+        write_line(out, item, prefix, updated, Some(update_value(update)))?;
     }
     out.flush()
 }
 
-/// The fields common to updates and deletions.
-fn header(item: &TargetNotification, prefix: Option<&Path>, path: &Path) -> Map<String, Value> {
-    let mut line = Map::new();
-    line.insert("source".to_owned(), item.target.as_str().into());
-    line.insert(
-        "subscription_list".to_owned(),
-        item.subscription_list.as_str().into(),
-    );
-    line.insert("timestamp".to_owned(), item.notification.timestamp.into());
+/// One line. Borrows what it can, as this runs for every update. Its fields are
+/// in alphabetical order.
+#[derive(Serialize)]
+struct Line<'a> {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<&'a str>,
+    path: String,
+    source: &'a str,
+    subscription_list: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a str>,
+    timestamp: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<Value>,
+}
 
-    if let Some(target) = prefix.map(|p| &p.target).filter(|t| !t.is_empty()) {
-        line.insert("target".to_owned(), target.as_str().into());
-    }
+/// Writes an update, or a deletion without `value`.
+fn write_line(
+    out: &mut impl io::Write,
+    item: &TargetNotification,
+    prefix: Option<&Path>,
+    path: &Path,
+    value: Option<Value>,
+) -> io::Result<()> {
     let origin = [Some(path), prefix]
         .into_iter()
         .flatten()
-        .map(|p| &p.origin)
+        .map(|p| p.origin.as_str())
         .find(|o| !o.is_empty());
-    if let Some(origin) = origin {
-        line.insert("origin".to_owned(), origin.as_str().into());
-    }
-
     let elems: Vec<_> = prefix
         .into_iter()
         .chain([path])
         .flat_map(elements)
         .collect();
-    line.insert(
-        "path".to_owned(),
-        path::format(elems.iter().map(|e| e.as_ref())).into(),
-    );
-    line
+    let line = Line {
+        source: &item.target,
+        subscription_list: &item.subscription_list,
+        timestamp: item.notification.timestamp,
+        target: prefix.map(|p| p.target.as_str()).filter(|t| !t.is_empty()),
+        origin,
+        path: path::format(elems.iter().map(|e| e.as_ref())),
+        deleted: value.is_none(),
+        value,
+    };
+    serde_json::to_writer(&mut *out, &line)?;
+    out.write_all(b"\n")
 }
 
 /// The elements of a path. Older devices send them as strings in `element`.

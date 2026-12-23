@@ -5,6 +5,16 @@
 
 use std::time::Duration;
 
+/// The units, longest first, with their length in nanoseconds.
+const UNITS: [(&str, u64); 6] = [
+    ("h", 3_600_000_000_000),
+    ("m", 60_000_000_000),
+    ("s", 1_000_000_000),
+    ("ms", 1_000_000),
+    ("us", 1_000),
+    ("ns", 1),
+];
+
 /// Parses a duration made of numbers with their unit, such as `30s`, `500ms`
 /// or `1m30s`. The units are `h`, `m`, `s`, `ms`, `us` and `ns`.
 ///
@@ -17,18 +27,17 @@ pub fn parse(text: &str) -> Result<Duration, ParseError> {
         .ok_or_else(|| ParseError(text.to_owned()))
 }
 
+/// The nanoseconds of a duration, as gNMI counts them: 64 bits, saturated.
+pub fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// Writes a duration the way [`parse`] reads it, such as `1m30s`.
 pub fn format(duration: Duration) -> String {
     let mut rest = duration.as_nanos();
     let mut text = String::new();
-    for (unit, size) in [
-        ("h", 3_600_000_000_000),
-        ("m", 60_000_000_000),
-        ("s", 1_000_000_000),
-        ("ms", 1_000_000),
-        ("us", 1_000),
-        ("ns", 1),
-    ] {
+    for (unit, size) in UNITS {
+        let size = u128::from(size);
         if rest >= size {
             text.push_str(&std::format!("{}{unit}", rest / size));
             rest %= size;
@@ -47,15 +56,7 @@ fn total_nanos(mut rest: &str) -> Option<u64> {
         let (number, tail) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit())?);
         let end = tail.find(|c: char| c.is_ascii_digit());
         let (unit, tail) = tail.split_at(end.unwrap_or(tail.len()));
-        let size: u64 = match unit {
-            "h" => 3_600_000_000_000,
-            "m" => 60_000_000_000,
-            "s" => 1_000_000_000,
-            "ms" => 1_000_000,
-            "us" => 1_000,
-            "ns" => 1,
-            _ => return None,
-        };
+        let &(_, size) = UNITS.iter().find(|(known, _)| *known == unit)?;
         if size >= previous {
             return None;
         }

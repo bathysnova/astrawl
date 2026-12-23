@@ -3,6 +3,7 @@
 //! These objects are meant to be identical on every node of a cluster: they
 //! never refer to files, environment variables or node-local defaults.
 
+mod object;
 mod resolve;
 mod serial;
 
@@ -17,6 +18,7 @@ use crate::connect::{ClientIdentity, Transport};
 use crate::defaults;
 use crate::proto::gnmi::Encoding;
 
+pub use object::{Object, is_valid_name};
 pub use resolve::{Problem, ResolveError, ResolvedSubscriptionList, ResolvedTarget};
 
 /// Identifier of an object, unique among objects of the same kind.
@@ -85,10 +87,23 @@ impl Settings {
             .chain(key)
     }
 
+    /// Whether one of its secrets is encrypted instead of given.
+    pub(crate) fn holds_sealed_secret(&self) -> bool {
+        let password = self.credentials.as_ref().map(|a| &a.password);
+        let key = identity(&self.transport).map(|i| &i.key);
+        password
+            .into_iter()
+            .chain(key)
+            .any(|s| s.sealed().is_some())
+    }
+
     /// Hides every secret, before showing the settings to someone.
     pub(crate) fn redact(&mut self) {
-        for (_, secret) in self.secrets_mut() {
-            *secret = Secret::redacted();
+        if let Some(account) = &mut self.credentials {
+            account.password = Secret::redacted();
+        }
+        if let Some(transport) = &mut self.transport {
+            transport.redact();
         }
     }
 
@@ -202,7 +217,7 @@ pub enum Mode {
     /// `ONCE`: the current state, once.
     Once,
     /// `STREAM`: values sent over time.
-    Stream(SubscriptionMode),
+    Stream(#[serde(deserialize_with = "serial::subscription_mode")] SubscriptionMode),
 }
 
 /// When a `STREAM` subscription list sends data, mirroring the protobuf enum of the

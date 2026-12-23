@@ -160,7 +160,7 @@ fn the_target_overrides_its_templates() {
     let credentials = config.resolve("leaf").unwrap().credentials.unwrap();
 
     assert_eq!(credentials.username, "own");
-    assert_eq!(credentials.password, "own-password");
+    assert_eq!(credentials.password.expose(), Some("own-password"));
 }
 
 #[test]

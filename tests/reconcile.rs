@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use astrawl::collect::{TargetNotification, Timing};
+use astrawl::collect::{Event, OnEvent, TargetNotification, Timing};
 use astrawl::config::{
     Config, Mode, Name, Output, Settings, SubscriptionList, SubscriptionMode, Target,
 };
@@ -83,7 +83,7 @@ async fn start(adjust: impl FnOnce(&mut Config)) -> Running {
     let mut config = config(&fake);
     adjust(&mut config);
     let (sender, notifications) = mpsc::channel(1024);
-    let mut collector = Collector::new(Timing::default(), sender, Arc::new(|_, _, _, _| {}));
+    let mut collector = Collector::new(Timing::default(), sender, Arc::new(|_, _, _| {}));
     collector.apply(&config);
     Running {
         fake,
@@ -332,4 +332,38 @@ async fn dropping_the_collector_stops_everything() {
     tokio::time::timeout(Duration::from_secs(5), ended)
         .await
         .expect("something is still collecting");
+}
+
+async fn next_delay(retries: &mut mpsc::UnboundedReceiver<Duration>) -> Duration {
+    tokio::time::timeout(Duration::from_secs(5), retries.recv())
+        .await
+        .expect("still waiting")
+        .expect("open")
+}
+
+#[tokio::test]
+async fn a_lower_retry_max_applies_to_the_wait_in_progress() {
+    let fake = FakeTarget::start().await;
+    let mut config = config(&fake);
+    config
+        .subscription_lists
+        .insert("system".to_owned(), list("/forbidden"));
+    settings(&mut config).retry_max = Some(Duration::from_secs(3600));
+    let (sender, _notifications) = mpsc::channel(16);
+    let (retried, mut retries) = mpsc::unbounded_channel();
+    let on_event: OnEvent = Arc::new(move |_, _, event| {
+        if let Event::Retrying { delay, .. } = event {
+            let _ = retried.send(delay);
+        }
+    });
+    let mut collector = Collector::new(Timing::default(), sender, on_event);
+    collector.apply(&config);
+    // Refused paths wait the longest delay at once.
+    let first = next_delay(&mut retries).await;
+    assert!(first > Duration::from_secs(60), "{first:?}");
+
+    settings(&mut config).retry_max = Some(Duration::from_secs(1));
+    collector.apply(&config);
+
+    next_delay(&mut retries).await;
 }

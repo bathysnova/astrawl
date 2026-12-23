@@ -9,6 +9,7 @@ use astrawl::defaults;
 use astrawl::duration;
 use astrawl::proto::gnmi::Encoding;
 use clap::ValueEnum;
+use serde_json::{Value, json};
 
 /// How to protect the connection to a target.
 #[derive(clap::Args)]
@@ -65,19 +66,48 @@ impl TlsFlags {
             Some(path) => Verification::Authority(read(path)?),
             None => Verification::SystemRoots,
         };
-        // clap guarantees that both or none are given.
-        let identity = match (&self.tls_cert, &self.tls_key) {
-            (Some(certificate), Some(key)) => Some(ClientIdentity {
-                certificate: read(certificate)?,
-                key: Secret::new(read(key)?),
-            }),
-            _ => None,
-        };
+        let identity = self.identity()?.map(|(certificate, key)| ClientIdentity {
+            certificate,
+            key: Secret::new(key),
+        });
         Ok(Transport::Tls {
             verification,
             server_name: self.tls_server_name.clone(),
             identity,
         })
+    }
+
+    /// Changes a transport as the API reads it, keeping what no flag names. Built
+    /// by hand, as the library refuses to serialize a client key in clear.
+    pub(crate) fn merge(&self, transport: Option<&Value>) -> Result<Value, String> {
+        if self.insecure {
+            return Ok(json!("plaintext"));
+        }
+        let mut tls = transport
+            .and_then(|t| t.get("tls"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if self.tls_skip_verify {
+            tls["verification"] = json!("disabled");
+        }
+        if let Some(path) = &self.tls_ca {
+            tls["verification"] = json!({ "authority": read(path)? });
+        }
+        if let Some(name) = &self.tls_server_name {
+            tls["server_name"] = json!(name);
+        }
+        if let Some((certificate, key)) = self.identity()? {
+            tls["identity"] = json!({ "certificate": certificate, "key": key });
+        }
+        Ok(json!({ "tls": tls }))
+    }
+
+    /// The client certificate and key, which clap wants both or none of.
+    fn identity(&self) -> Result<Option<(String, String)>, String> {
+        match (&self.tls_cert, &self.tls_key) {
+            (Some(certificate), Some(key)) => Ok(Some((read(certificate)?, read(key)?))),
+            _ => Ok(None),
+        }
     }
 }
 

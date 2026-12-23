@@ -4,7 +4,7 @@ mod support;
 
 use std::time::Duration;
 
-use axum::http::{Method, StatusCode};
+use axum::http::{Method, StatusCode, header};
 use serde_json::{Value, json};
 use support::directory::Directory;
 use support::node::TestNode;
@@ -220,4 +220,60 @@ async fn the_status_tells_why_a_collection_fails() {
     let status = wait_for_status(&node, failed).await;
     let error = status["targets"]["leaf"]["system"]["error"].as_str();
     assert!(error.unwrap().contains("Unauthenticated"), "{status}");
+}
+
+#[tokio::test]
+async fn the_status_forgets_an_error_once_subscribed_again() {
+    let fake = FakeTarget::start_secure().await;
+    let directory = Directory::new();
+    let node = TestNode::start(&directory.0).await;
+    configure(&node, &fake).await;
+    wait_for_status(&node, receives).await;
+    // A list which gets no data after reconnecting, only the end of the state.
+    let quiet = json!({
+        "paths": ["/system"],
+        "mode": {"STREAM": "ON_CHANGE"},
+        "updates_only": true,
+    });
+    created(&node, "/v1/subscription-lists/system", quiet).await;
+    while fake.requests().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let error = |status: &Value| status["targets"]["leaf"]["system"]["error"].clone();
+
+    fake.disconnect();
+    wait_for_status(&node, |status| !error(status).is_null()).await;
+
+    wait_for_status(&node, |status| error(status).is_null()).await;
+}
+
+#[tokio::test]
+async fn a_write_on_an_outdated_version_is_refused() {
+    let directory = Directory::new();
+    let node = TestNode::start(&directory.0).await;
+    let path = "/v1/templates/lab";
+    let body = |port: u16| Some(json!({ "port": port }));
+    let absent = [(header::IF_NONE_MATCH, "*")];
+
+    let created = node.send(Method::PUT, path, &absent, body(1)).await;
+    assert_eq!(created.status, StatusCode::NO_CONTENT);
+    let again = node.send(Method::PUT, path, &absent, body(2)).await;
+    assert_eq!(again.status, StatusCode::PRECONDITION_FAILED);
+
+    let read = node.send(Method::GET, path, &[], None).await;
+    let version = read.etag.expect("a version");
+    let current = [(header::IF_MATCH, version.as_str())];
+    let changed = node.send(Method::PUT, path, &current, body(3)).await;
+    assert_eq!(changed.status, StatusCode::NO_CONTENT);
+
+    // As a second administrator who read before that change.
+    let lost = node.send(Method::PUT, path, &current, body(4)).await;
+    assert_eq!(lost.status, StatusCode::PRECONDITION_FAILED);
+    let deleted = node.send(Method::DELETE, path, &current, None).await;
+    assert_eq!(deleted.status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(node.get(path).await.1["port"], json!(3));
+
+    let unreadable = [(header::IF_MATCH, "3")];
+    let refused = node.send(Method::PUT, path, &unreadable, body(5)).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
 }

@@ -4,21 +4,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use astrawl::api::{self, Identity};
+use astrawl::api::{self, Answer, Client, Identity};
 use astrawl::node::Node;
 use astrawl::store::Store;
-use axum::body::{Body, to_bytes};
-use axum::http::{Method, Request, StatusCode, header};
-use hyper_util::rt::TokioIo;
+use axum::http::{HeaderName, Method, StatusCode};
 use serde_json::Value;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::crypto::aws_lc_rs;
-use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 pub struct TestNode {
     pub token: String,
@@ -63,8 +56,7 @@ impl TestNode {
             .expect("server task");
     }
 
-    /// Sends a request with `token`, over a connection trusting only the
-    /// certificate of the node. Returns the status and the JSON body.
+    /// Sends a request with `token`. Returns the status and the JSON body.
     pub async fn request_as(
         &self,
         token: &str,
@@ -72,42 +64,27 @@ impl TestNode {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
-        let mut roots = RootCertStore::empty();
-        let certificate = CertificateDer::from_pem_slice(self.certificate.as_bytes());
-        roots.add(certificate.expect("PEM")).expect("certificate");
-        let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("protocols")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let tcp = TcpStream::connect(self.address).await.expect("connect");
-        let name = ServerName::try_from("localhost").expect("name");
-        let tls = TlsConnector::from(Arc::new(config))
-            .connect(name, tcp)
+        let client = Client::new(&self.address(), &self.certificate, token).expect("client");
+        let answer = client
+            .send(method, path, &[], body.as_ref())
             .await
-            .expect("TLS");
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-            .await
-            .expect("HTTP");
-        tokio::spawn(connection);
+            .expect("answer");
+        (answer.status, answer.body)
+    }
 
-        let request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(header::HOST, "localhost")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            // One request per connection, so that the node can stop at once.
-            .header(header::CONNECTION, "close")
-            .body(body.map_or_else(String::new, |b| b.to_string()))
-            .expect("request");
-        let response = sender.send_request(request).await.expect("response");
-        let status = response.status();
-        let bytes = to_bytes(Body::new(response.into_body()), 1 << 20)
+    /// Same as [`TestNode::request_as`] with the right token and more headers.
+    pub async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(HeaderName, &str)],
+        body: Option<Value>,
+    ) -> Answer {
+        let client = Client::new(&self.address(), &self.certificate, &self.token).expect("client");
+        client
+            .send(method, path, headers, body.as_ref())
             .await
-            .expect("body");
-        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        (status, body)
+            .expect("answer")
     }
 
     pub async fn get(&self, path: &str) -> (StatusCode, Value) {

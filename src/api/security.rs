@@ -24,7 +24,8 @@ use crate::store::{Store, StoreError};
 
 /// Name of the file holding the token, in the data directory.
 pub const TOKEN_FILE: &str = "token";
-const CERTIFICATE_FILE: &str = "api.crt";
+/// Name of the file holding the certificate, in the data directory.
+pub const CERTIFICATE_FILE: &str = "api.crt";
 const KEY_FILE: &str = "api.key";
 
 /// What the API presents, and what it asks from clients.
@@ -47,6 +48,12 @@ impl Identity {
             |e: rcgen::Error| StoreError::Corrupted(CERTIFICATE_FILE.into(), e.to_string());
         let (certificate, key) = match store.read_file(CERTIFICATE_FILE)? {
             Some(certificate) => {
+                if !names.is_empty() {
+                    eprintln!(
+                        "warning: names are ignored, {CERTIFICATE_FILE} exists: remove it \
+                         and {KEY_FILE} to generate it again"
+                    );
+                }
                 let sealed = store
                     .read_file(KEY_FILE)?
                     .ok_or_else(|| StoreError::MissingKey(KEY_FILE.into()))?;

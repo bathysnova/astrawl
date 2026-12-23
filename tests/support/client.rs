@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use astrawl::BoxError;
 use astrawl::collect::{TargetNotification, Timing, attempt_target};
 use astrawl::config::{Mode, ResolvedSubscriptionList, ResolvedTarget, SubscriptionMode};
 use astrawl::connect::Transport;
@@ -51,12 +52,7 @@ pub fn target(address: String, mode: Mode) -> ResolvedTarget {
 }
 
 /// Makes one attempt, returning everything received until it ends.
-pub async fn attempt(
-    target: ResolvedTarget,
-) -> (
-    Vec<TargetNotification>,
-    Result<(), Box<dyn std::error::Error + Send + Sync>>,
-) {
+pub async fn attempt(target: ResolvedTarget) -> (Vec<TargetNotification>, Result<(), BoxError>) {
     let (sender, mut receiver) = mpsc::channel(16);
     let collection = tokio::spawn(attempt_target(Arc::new(target), Timing::default(), sender));
     let mut notifications = Vec::new();

@@ -2,11 +2,11 @@
 //! any saved configuration, for debugging.
 
 use std::collections::BTreeSet;
-use std::error::Error;
 use std::io;
 use std::sync::Arc;
 
-use astrawl::collect::{OnRetry, Timing, attempt_target, collect_target, describe};
+use astrawl::BoxError;
+use astrawl::collect::{Event, OnEvent, Timing, attempt_target, collect_target, describe};
 use astrawl::config::{Account, Config, Output, Secret, Settings, SubscriptionList, Target};
 use astrawl::output;
 use astrawl::proto::gnmi::Encoding;
@@ -56,12 +56,9 @@ pub(crate) struct Args {
     username: Option<String>,
 }
 
-pub(crate) async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
+pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
     let (host, port) = split_address(&args.address)?;
     let once = args.mode.once();
-    if once && args.updates_only {
-        return Err("--updates-only does not apply to this mode".into());
-    }
     let mode = args.mode.mode()?;
     let transport = args.tls.transport()?;
     let password = args
@@ -114,15 +111,17 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> 
         if once {
             return attempt_target(target, Timing::default(), samples).await;
         }
-        let on_retry: OnRetry = Arc::new(|_, subscription_list, error, delay| {
-            eprintln!(
-                "{subscription_list}: {}; retrying in {delay:.1?}",
-                describe(error)
-            );
+        let on_event: OnEvent = Arc::new(|_, subscription_list, event| {
+            if let Event::Retrying { error, delay } = event {
+                eprintln!(
+                    "{subscription_list}: {}; retrying in {delay:.1?}",
+                    describe(error)
+                );
+            }
         });
-        collect_target(target, Timing::default(), samples, on_retry).await
+        collect_target(target, Timing::default(), samples, on_event).await
     });
-    let mut out = io::stdout();
+    let mut out = io::BufWriter::new(io::stdout().lock());
     // Ends when the collection drops its side of the channel.
     while let Some(sample) = received.recv().await {
         match output::write_json(&mut out, &sample) {

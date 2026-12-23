@@ -3,6 +3,7 @@
 //! Each subscription list is its own gRPC call, retried on its own, so that a path
 //! the target refuses does not stop the others. The calls share a connection.
 
+use crate::BoxError;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
@@ -17,17 +18,18 @@ use tonic::Code;
 use tonic::transport::Channel;
 
 use crate::backoff::Backoff;
-use crate::config::{Mode, Name, ResolvedSubscriptionList, ResolvedTarget, SubscriptionMode};
-use crate::connect::{Credentials, Keepalive, Transport, channel};
+use crate::config::{
+    Account, Mode, Name, ResolvedSubscriptionList, ResolvedTarget, SubscriptionMode,
+};
+use crate::connect::{self, Keepalive, Transport, channel};
 use crate::defaults;
+use crate::duration::nanos;
 use crate::proto::gnmi::g_nmi_client::GNmiClient;
 use crate::proto::gnmi::{
     Encoding, Notification, SubscribeRequest, Subscription, SubscriptionList,
     SubscriptionMode as ProtoSubscriptionMode, subscribe_request, subscribe_response,
     subscription_list,
 };
-
-type BoxError = Box<dyn Error + Send + Sync>;
 
 /// A notification received from a target, and where it must go.
 #[derive(Debug)]
@@ -171,9 +173,20 @@ impl Error for CollectError {
     }
 }
 
-/// Told the target and subscription list which failed, why, and when the next
-/// attempt is.
-pub type OnRetry = Arc<dyn Fn(&str, &str, &CollectError, Duration) + Send + Sync>;
+/// What happens to a subscription list, apart from its data.
+#[derive(Debug)]
+pub enum Event<'a> {
+    /// The target sent its current state: the subscription works.
+    Synced,
+    /// The call failed, and is tried again after `delay`.
+    Retrying {
+        error: &'a CollectError,
+        delay: Duration,
+    },
+}
+
+/// Told the target, the subscription list and what happens to it.
+pub type OnEvent = Arc<dyn Fn(&str, &str, Event<'_>) + Send + Sync>;
 
 /// Collects every subscription list of a target, reconnecting after failures, and
 /// sends what arrives to `notifications`.
@@ -189,9 +202,9 @@ pub async fn collect_target(
     target: Arc<ResolvedTarget>,
     timing: Timing,
     notifications: mpsc::Sender<TargetNotification>,
-    on_retry: OnRetry,
+    on_event: OnEvent,
 ) -> Result<(), BoxError> {
-    run(target, timing, notifications, Some(on_retry)).await
+    run(target, timing, notifications, Some(on_event)).await
 }
 
 /// Same as [`collect_target`], with a single attempt: the first failure of any
@@ -208,23 +221,16 @@ async fn run(
     target: Arc<ResolvedTarget>,
     timing: Timing,
     notifications: mpsc::Sender<TargetNotification>,
-    on_retry: Option<OnRetry>,
+    on_event: Option<OnEvent>,
 ) -> Result<(), BoxError> {
-    let channel = channel(
-        &target.address,
-        &target.transport,
-        timing.keepalive(&target),
-    )?;
-
+    // The caller may have built the target by hand.
+    target
+        .transport
+        .check()
+        .map_err(|reasons| reasons.join("; "))?;
     // Aborts the remaining subscription lists when dropped.
     let mut tasks = JoinSet::new();
-    let (_retry_max, longest) = watch::channel(target.retry_max);
-    let session = Session {
-        channel,
-        connection: Arc::new(Connection::from(&*target)),
-        login: Login::default(),
-        retry_max: longest,
-    };
+    let (session, _retry_max) = Session::new(&target, timing.keepalive(&target))?;
     for list in &target.subscription_lists {
         let (call, _) = Call::new(
             session.clone(),
@@ -232,7 +238,7 @@ async fn run(
             timing.clone(),
             notifications.clone(),
         );
-        tasks.spawn(call.keep(on_retry.clone()));
+        tasks.spawn(call.keep(on_event.clone()));
     }
     while let Some(finished) = tasks.join_next().await {
         finished??;
@@ -247,7 +253,7 @@ pub(crate) struct Connection {
     name: Name,
     address: String,
     transport: Transport,
-    credentials: Option<Credentials>,
+    credentials: Option<Account>,
     encoding: Encoding,
 }
 
@@ -289,6 +295,23 @@ pub(crate) struct Session {
     pub(crate) retry_max: watch::Receiver<Duration>,
 }
 
+impl Session {
+    /// Also returns what changes the longest delay before reconnecting.
+    pub(crate) fn new(
+        target: &ResolvedTarget,
+        keepalive: Keepalive,
+    ) -> Result<(Self, watch::Sender<Duration>), BoxError> {
+        let (retry_max, longest) = watch::channel(target.retry_max);
+        let session = Self {
+            channel: channel(&target.address, &target.transport, keepalive)?,
+            connection: Arc::new(Connection::from(target)),
+            login: Login::default(),
+            retry_max: longest,
+        };
+        Ok((session, retry_max))
+    }
+}
+
 /// One subscription list of a target.
 pub(crate) struct Call {
     session: Session,
@@ -318,18 +341,18 @@ impl Call {
         (call, sender)
     }
 
-    /// Attempts until success, or once without `on_retry`.
-    pub(crate) async fn keep(self, on_retry: Option<OnRetry>) -> Result<(), CollectError> {
+    /// Attempts until success, or once without `on_event`.
+    pub(crate) async fn keep(self, on_event: Option<OnEvent>) -> Result<(), CollectError> {
         let mut backoff = Backoff::new(self.timing.retry_min, *self.session.retry_max.borrow());
         loop {
             let started = Instant::now();
             let mut received = false;
-            let error = match self.attempt(&mut received).await {
+            let error = match self.attempt(&mut received, on_event.as_ref()).await {
                 Ok(()) => return Ok(()),
                 Err(CollectError::NoReader) => return Err(CollectError::NoReader),
                 Err(error) => error,
             };
-            let Some(on_retry) = &on_retry else {
+            let Some(on_event) = &on_event else {
                 return Err(error);
             };
             let retry_max = *self.session.retry_max.borrow();
@@ -352,19 +375,45 @@ impl Call {
             {
                 delay = until.saturating_duration_since(Instant::now());
             }
-            on_retry(
-                &self.session.connection.name,
-                &self.list.name,
-                &error,
-                delay,
+            self.tell(
+                on_event,
+                Event::Retrying {
+                    error: &error,
+                    delay,
+                },
             );
-            tokio::time::sleep(delay).await;
+            // Refused credentials keep their own delay.
+            self.wait(delay, code != Some(Code::Unauthenticated)).await;
+        }
+    }
+
+    fn tell(&self, on_event: &OnEvent, event: Event<'_>) {
+        on_event(&self.session.connection.name, &self.list.name, event);
+    }
+
+    /// Sleeps for `delay`, cut short if `shortens` and `retry_max` is lowered
+    /// meanwhile.
+    async fn wait(&self, delay: Duration, shortens: bool) {
+        let mut retry_max = self.session.retry_max.clone();
+        let started = Instant::now();
+        let mut left = delay;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(left.saturating_sub(started.elapsed())) => return,
+                Ok(()) = retry_max.changed(), if shortens => {
+                    left = left.min(started.elapsed().saturating_add(*retry_max.borrow()));
+                }
+            }
         }
     }
 
     /// One `Subscribe` call. `received` is set once the target has sent
     /// something.
-    async fn attempt(&self, received: &mut bool) -> Result<(), CollectError> {
+    async fn attempt(
+        &self,
+        received: &mut bool,
+        on_event: Option<&OnEvent>,
+    ) -> Result<(), CollectError> {
         let list = &self.list;
         let connection = &self.session.connection;
         let mut client = GNmiClient::new(self.session.channel.clone())
@@ -377,8 +426,7 @@ impl Call {
         let mut call = tonic::Request::new(requests);
         let mut login = None;
         if let Some(credentials) = &connection.credentials {
-            credentials
-                .apply(call.metadata_mut())
+            connect::authenticate(call.metadata_mut(), credentials)
                 .map_err(CollectError::Target)?;
             let state = self.session.login.lock().await;
             match &*state {
@@ -395,13 +443,12 @@ impl Call {
         // The target must send its state, or its end, whatever the mode.
         let mut stall = Some(self.timing.initial_state_timeout);
         let subscribed = expect(stall, client.subscribe(call)).await;
-        if let Some(state) = &mut login {
-            match &subscribed {
-                Ok(_) => **state = Credential::Accepted,
-                Err(error) => self.refuse(state, error),
-            }
+        match (login, &subscribed) {
+            (Some(mut state), Ok(_)) => *state = Credential::Accepted,
+            (Some(mut state), Err(error)) => self.note_failure(&mut state, error),
+            (None, Err(error)) => self.failed(error).await,
+            (None, Ok(_)) => {}
         }
-        drop(login);
         let mut responses = subscribed?.into_inner();
 
         loop {
@@ -409,9 +456,7 @@ impl Call {
                 Ok(Some(response)) => response,
                 Ok(None) => return Err(CollectError::Closed),
                 Err(error) => {
-                    if connection.credentials.is_some() {
-                        self.refuse(&mut *self.session.login.lock().await, &error);
-                    }
+                    self.failed(&error).await;
                     return Err(error);
                 }
             };
@@ -435,6 +480,9 @@ impl Call {
                         return Ok(());
                     }
                     stall = period(list.mode).map(|p| self.timing.stall_after(p));
+                    if let Some(on_event) = on_event {
+                        self.tell(on_event, Event::Synced);
+                    }
                 }
                 Some(subscribe_response::Response::Error(error)) => {
                     let status = tonic::Status::unknown(error.message);
@@ -445,15 +493,26 @@ impl Call {
         }
     }
 
-    /// Records that the credentials were refused, if that is what `error` says.
-    fn refuse(&self, state: &mut Credential, error: &CollectError) {
-        if let CollectError::Target(status) = error
-            && status.code() == Code::Unauthenticated
-        {
-            *state = Credential::Refused {
-                until: Instant::now() + self.timing.auth_retry,
-                message: status.message().to_owned(),
-            };
+    /// Same as [`Call::note_failure`], for a call not holding the login.
+    async fn failed(&self, error: &CollectError) {
+        if self.session.connection.credentials.is_some() {
+            self.note_failure(&mut *self.session.login.lock().await, error);
+        }
+    }
+
+    /// Records what a failure says of the credentials.
+    fn note_failure(&self, state: &mut Credential, error: &CollectError) {
+        match error {
+            CollectError::Target(status) if status.code() == Code::Unauthenticated => {
+                *state = Credential::Refused {
+                    until: Instant::now() + self.timing.auth_retry,
+                    message: status.message().to_owned(),
+                };
+            }
+            // The password may have changed on the device while the link was
+            // lost: one list at a time finds out again.
+            _ if matches!(state, Credential::Accepted) => *state = Credential::Unproven,
+            _ => {}
         }
     }
 }
@@ -484,7 +543,6 @@ fn is_permanent(code: Code) -> bool {
 }
 
 fn request(encoding: Encoding, list: &ResolvedSubscriptionList) -> SubscribeRequest {
-    let nanos = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
     // The mode of each path is ignored by a `ONCE` list.
     let (list_mode, stream) = match list.mode {
         Mode::Once => (

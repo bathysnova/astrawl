@@ -5,20 +5,22 @@ mod client;
 pub(crate) mod flags;
 mod render;
 
-use std::error::Error;
+use astrawl::BoxError;
 use std::io::{self, BufRead, IsTerminal};
+use std::marker::PhantomData;
 use std::time::Duration;
 
-use astrawl::connect::Transport;
+use astrawl::config::{Object, Output, Settings, SubscriptionList, Target, is_valid_name};
 use astrawl::duration;
 use astrawl::proto::gnmi::Encoding;
+use astrawl::store::StoreError;
 use clap::{Subcommand, ValueEnum};
+use hyper::header;
 use serde_json::{Map, Value, json};
 
-use client::{ApiFlags, Client};
+use client::{ApiFlags, Found, Node, Written};
 use flags::{EncodingArg, ModeFlags, TlsFlags};
 
-type BoxError = Box<dyn Error + Send + Sync>;
 type Fields = Map<String, Value>;
 
 #[derive(clap::Args)]
@@ -242,42 +244,10 @@ enum ListField {
     Outputs,
 }
 
-impl SettingField {
-    fn key(self) -> &'static str {
-        match self {
-            Self::Port => "port",
-            Self::Transport => "transport",
-            Self::Credentials => "credentials",
-            Self::Encoding => "encoding",
-            Self::RetryMax => "retry_max",
-            Self::SubscriptionLists => "subscription_lists",
-            Self::Outputs => "outputs",
-        }
-    }
-}
-
-impl TargetField {
-    fn key(self) -> &'static str {
-        match self {
-            Self::Port => "port",
-            Self::Transport => "transport",
-            Self::Credentials => "credentials",
-            Self::Encoding => "encoding",
-            Self::RetryMax => "retry_max",
-            Self::SubscriptionLists => "subscription_lists",
-            Self::Outputs => "outputs",
-            Self::Templates => "templates",
-        }
-    }
-}
-
-impl ListField {
-    fn key(self) -> &'static str {
-        match self {
-            Self::Origin => "origin",
-            Self::Prefix => "prefix",
-            Self::Outputs => "outputs",
-        }
+/// Removes the named settings, whose keys are the flag names with underscores.
+fn remove<F: ValueEnum>(object: &mut Fields, fields: &[F]) {
+    for value in fields.iter().filter_map(ValueEnum::to_possible_value) {
+        object.remove(&value.get_name().replace('-', "_"));
     }
 }
 
@@ -310,7 +280,8 @@ impl SettingsFlags {
         insert_names(object, "subscription_lists", &self.subscription_lists);
         insert_names(object, "outputs", &self.outputs);
         if self.tls.given() {
-            object.insert("transport".to_owned(), transport(&self.tls)?);
+            let transport = self.tls.merge(object.get("transport"))?;
+            object.insert("transport".to_owned(), transport);
         }
         Ok(())
     }
@@ -369,22 +340,6 @@ fn insert_names(object: &mut Fields, key: &str, names: &[String]) {
     }
 }
 
-/// The transport as the API reads it. Built by hand around the client key,
-/// which the library refuses to serialize in clear.
-fn transport(flags: &TlsFlags) -> Result<Value, BoxError> {
-    let mut transport = flags.transport()?;
-    let identity = match &mut transport {
-        Transport::Tls { identity, .. } => identity.take(),
-        Transport::Plaintext => None,
-    };
-    let mut value = serde_json::to_value(transport)?;
-    if let Some(identity) = identity {
-        let key = identity.key.expose().ok_or("the client key is sealed")?;
-        value["tls"]["identity"] = json!({ "certificate": identity.certificate, "key": key });
-    }
-    Ok(value)
-}
-
 /// Reads a password from the standard input, or asks for it without echo.
 fn password(from_stdin: bool) -> Result<String, BoxError> {
     let password = if from_stdin {
@@ -402,64 +357,36 @@ fn password(from_stdin: bool) -> Result<String, BoxError> {
     Ok(password)
 }
 
-/// One kind of configuration object, as the API and the messages name it.
-struct Kind {
-    path: &'static str,
-    label: &'static str,
-}
-
-const TARGETS: Kind = Kind {
-    path: "targets",
-    label: "target",
-};
-const TEMPLATES: Kind = Kind {
-    path: "templates",
-    label: "template",
-};
-const SUBSCRIPTION_LISTS: Kind = Kind {
-    path: "subscription-lists",
-    label: "subscription list",
-};
-const OUTPUTS: Kind = Kind {
-    path: "outputs",
-    label: "output",
-};
-
-struct Objects {
-    client: Client,
-    kind: Kind,
+struct Objects<T> {
+    node: Node,
     json: bool,
+    kind: PhantomData<T>,
 }
 
-impl Objects {
-    fn new(api: &ApiFlags, kind: Kind) -> Result<Self, BoxError> {
+impl<T: Object> Objects<T> {
+    fn new(api: &ApiFlags) -> Result<Self, BoxError> {
         Ok(Self {
-            client: Client::new(api)?,
-            kind,
+            node: Node::new(api)?,
             json: api.json,
+            kind: PhantomData,
         })
     }
 
     /// Where an object is. Names are checked as they become part of a URL.
     fn path(&self, name: &str) -> Result<String, BoxError> {
-        let valid = !matches!(name, "" | "." | "..")
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
-        if !valid {
-            return Err(
-                format!("invalid name {name:?}: use letters, digits, '.', '_' and '-'").into(),
-            );
+        if !is_valid_name(name) {
+            let error = StoreError::InvalidName(name.to_owned());
+            return Err(error.into());
         }
-        Ok(format!("/v1/{}/{name}", self.kind.path))
+        Ok(format!("/v1/{}/{name}", T::PATH))
     }
 
     fn missing(&self, name: &str) -> BoxError {
-        format!("no {} named {name}", self.kind.label).into()
+        format!("no {} named {name}", T::LABEL).into()
     }
 
     fn done(&self, name: &str, what: &str) -> Result<(), BoxError> {
-        render::print(&format!("{} {name} {what}\n", self.kind.label))?;
+        render::print(&format!("{} {name} {what}\n", T::LABEL))?;
         Ok(())
     }
 
@@ -467,14 +394,21 @@ impl Objects {
     async fn add(
         &self,
         name: &str,
-        build: impl FnOnce() -> Result<Value, BoxError>,
+        build: impl FnOnce(&mut Value) -> Result<(), BoxError>,
     ) -> Result<(), BoxError> {
         let path = self.path(name)?;
-        if self.client.find(&path).await?.is_some() {
-            return Err(format!("{} {name} already exists: use set", self.kind.label).into());
+        let exists = || format!("{} {name} already exists: use set", T::LABEL);
+        // Before building, which may ask for a password.
+        if self.node.find(&path).await?.is_some() {
+            return Err(exists().into());
         }
-        self.client.put(&path, &build()?).await?;
-        self.done(name, "added")
+        let mut object = Value::Object(Fields::new());
+        build(&mut object)?;
+        let headers = [(header::IF_NONE_MATCH, "*")];
+        match self.node.put(&path, &object, &headers).await? {
+            Written::Done => self.done(name, "added"),
+            Written::Stale => Err(exists().into()),
+        }
     }
 
     /// Sends back an existing object once `change` has edited it. Secrets come
@@ -485,23 +419,27 @@ impl Objects {
         change: impl FnOnce(&mut Value) -> Result<(), BoxError>,
     ) -> Result<(), BoxError> {
         let path = self.path(name)?;
-        let found = self.client.find(&path).await?;
-        let mut object = found.ok_or_else(|| self.missing(name))?;
-        let before = object.clone();
-        change(&mut object)?;
-        if object == before {
+        let found = self.node.find(&path).await?;
+        let Found { etag, mut body } = found.ok_or_else(|| self.missing(name))?;
+        let before = body.clone();
+        change(&mut body)?;
+        if body == before {
             return Err("nothing to change".into());
         }
-        self.client.put(&path, &object).await?;
-        self.done(name, "changed")
+        let etag = etag.ok_or("the node gave no version")?;
+        let headers = [(header::IF_MATCH, etag.as_str())];
+        match self.node.put(&path, &body, &headers).await? {
+            Written::Done => self.done(name, "changed"),
+            Written::Stale => {
+                Err(format!("{} {name} changed meanwhile: try again", T::LABEL).into())
+            }
+        }
     }
 
     async fn delete(&self, name: &str) -> Result<(), BoxError> {
-        let path = self.path(name)?;
-        if self.client.find(&path).await?.is_none() {
+        if !self.node.delete(&self.path(name)?).await? {
             return Err(self.missing(name));
         }
-        self.client.delete(&path).await?;
         self.done(name, "deleted")
     }
 
@@ -510,8 +448,8 @@ impl Objects {
         if resolved {
             path.push_str("/resolved");
         }
-        let found = self.client.find(&path).await?;
-        let object = found.ok_or_else(|| self.missing(name))?;
+        let found = self.node.find(&path).await?;
+        let object = found.ok_or_else(|| self.missing(name))?.body;
         let text = if self.json {
             render::json(&object)
         } else {
@@ -527,7 +465,7 @@ impl Objects {
         titles: &[&str],
         row: impl Fn(&Value) -> Vec<String>,
     ) -> Result<(), BoxError> {
-        let all = self.client.get(&format!("/v1/{}", self.kind.path)).await?;
+        let all = self.node.get(&format!("/v1/{}", T::PATH)).await?;
         if self.json {
             render::print(&render::json(&all))?;
             return Ok(());
@@ -546,6 +484,19 @@ impl Objects {
     }
 }
 
+/// Edits the fields of an object, for the kinds which have some.
+fn fields(
+    edit: impl FnOnce(&mut Fields) -> Result<(), BoxError>,
+) -> impl FnOnce(&mut Value) -> Result<(), BoxError> {
+    |object| {
+        edit(
+            object
+                .as_object_mut()
+                .ok_or("unexpected answer of the node")?,
+        )
+    }
+}
+
 /// The names of a list field, for a table.
 fn joined(value: &Value) -> String {
     let names: Vec<_> = value
@@ -561,15 +512,8 @@ fn joined(value: &Value) -> String {
     }
 }
 
-/// The object as fields to edit.
-fn fields(object: &mut Value) -> Result<&mut Fields, BoxError> {
-    Ok(object
-        .as_object_mut()
-        .ok_or("unexpected answer of the node")?)
-}
-
 pub(crate) async fn target(command: TargetCommand) -> Result<(), BoxError> {
-    let objects = Objects::new(&command.api, TARGETS)?;
+    let objects = Objects::<Target>::new(&command.api)?;
     match command.action {
         TargetAction::Add {
             name,
@@ -578,13 +522,14 @@ pub(crate) async fn target(command: TargetCommand) -> Result<(), BoxError> {
             settings,
         } => {
             objects
-                .add(&name, || {
-                    let mut object = Fields::new();
-                    object.insert("address".to_owned(), address.into());
-                    insert_names(&mut object, "templates", &templates);
-                    settings.apply(&mut object)?;
-                    Ok(object.into())
-                })
+                .add(
+                    &name,
+                    fields(|object| {
+                        object.insert("address".to_owned(), address.into());
+                        insert_names(object, "templates", &templates);
+                        settings.apply(object)
+                    }),
+                )
                 .await
         }
         TargetAction::Set {
@@ -595,17 +540,17 @@ pub(crate) async fn target(command: TargetCommand) -> Result<(), BoxError> {
             unset,
         } => {
             objects
-                .set(&name, |object| {
-                    let object = fields(object)?;
-                    for field in unset {
-                        object.remove(field.key());
-                    }
-                    if let Some(address) = address {
-                        object.insert("address".to_owned(), address.into());
-                    }
-                    insert_names(object, "templates", &templates);
-                    settings.apply(object)
-                })
+                .set(
+                    &name,
+                    fields(|object| {
+                        remove(object, &unset);
+                        if let Some(address) = address {
+                            object.insert("address".to_owned(), address.into());
+                        }
+                        insert_names(object, "templates", &templates);
+                        settings.apply(object)
+                    }),
+                )
                 .await
         }
         TargetAction::List => {
@@ -625,15 +570,11 @@ pub(crate) async fn target(command: TargetCommand) -> Result<(), BoxError> {
 }
 
 pub(crate) async fn template(command: TemplateCommand) -> Result<(), BoxError> {
-    let objects = Objects::new(&command.api, TEMPLATES)?;
+    let objects = Objects::<Settings>::new(&command.api)?;
     match command.action {
         TemplateAction::Add { name, settings } => {
             objects
-                .add(&name, || {
-                    let mut object = Fields::new();
-                    settings.apply(&mut object)?;
-                    Ok(object.into())
-                })
+                .add(&name, fields(|object| settings.apply(object)))
                 .await
         }
         TemplateAction::Set {
@@ -642,13 +583,13 @@ pub(crate) async fn template(command: TemplateCommand) -> Result<(), BoxError> {
             unset,
         } => {
             objects
-                .set(&name, |object| {
-                    let object = fields(object)?;
-                    for field in unset {
-                        object.remove(field.key());
-                    }
-                    settings.apply(object)
-                })
+                .set(
+                    &name,
+                    fields(|object| {
+                        remove(object, &unset);
+                        settings.apply(object)
+                    }),
+                )
                 .await
         }
         TemplateAction::List => {
@@ -671,26 +612,22 @@ pub(crate) async fn template(command: TemplateCommand) -> Result<(), BoxError> {
 }
 
 pub(crate) async fn subscription_list(command: SubscriptionListCommand) -> Result<(), BoxError> {
-    let objects = Objects::new(&command.api, SUBSCRIPTION_LISTS)?;
+    let objects = Objects::<SubscriptionList>::new(&command.api)?;
     match command.action {
         SubscriptionListAction::Add { name, list } => {
             objects
-                .add(&name, || {
-                    let mut object = Fields::new();
-                    list.apply(&mut object)?;
-                    Ok(object.into())
-                })
+                .add(&name, fields(|object| list.apply(object)))
                 .await
         }
         SubscriptionListAction::Set { name, list, unset } => {
             objects
-                .set(&name, |object| {
-                    let object = fields(object)?;
-                    for field in unset {
-                        object.remove(field.key());
-                    }
-                    list.apply(object)
-                })
+                .set(
+                    &name,
+                    fields(|object| {
+                        remove(object, &unset);
+                        list.apply(object)
+                    }),
+                )
                 .await
         }
         SubscriptionListAction::List => {
@@ -713,20 +650,18 @@ pub(crate) async fn subscription_list(command: SubscriptionListCommand) -> Resul
 }
 
 pub(crate) async fn output(command: OutputCommand) -> Result<(), BoxError> {
-    let objects = Objects::new(&command.api, OUTPUTS)?;
-    let value = |kind: OutputType| match kind {
-        OutputType::Stdout => Value::from("stdout"),
+    let objects = Objects::<Output>::new(&command.api)?;
+    let write = |kind: OutputType| {
+        move |object: &mut Value| {
+            *object = match kind {
+                OutputType::Stdout => Value::from("stdout"),
+            };
+            Ok(())
+        }
     };
     match command.action {
-        OutputAction::Add { name, kind } => objects.add(&name, || Ok(value(kind))).await,
-        OutputAction::Set { name, kind } => {
-            objects
-                .set(&name, |object| {
-                    *object = value(kind);
-                    Ok(())
-                })
-                .await
-        }
+        OutputAction::Add { name, kind } => objects.add(&name, write(kind)).await,
+        OutputAction::Set { name, kind } => objects.set(&name, write(kind)).await,
         OutputAction::List => {
             objects
                 .list(&["TYPE"], |output| {
@@ -740,7 +675,7 @@ pub(crate) async fn output(command: OutputCommand) -> Result<(), BoxError> {
 }
 
 pub(crate) async fn status(command: StatusCommand) -> Result<(), BoxError> {
-    let status = Client::new(&command.api)?.get("/v1/status").await?;
+    let status = Node::new(&command.api)?.get("/v1/status").await?;
     let text = if command.api.json {
         render::json(&status)
     } else {

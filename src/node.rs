@@ -4,16 +4,16 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::collect::{OnRetry, TargetNotification, Timing, describe};
+use crate::collect::{Event, OnEvent, TargetNotification, Timing, describe};
 use crate::config::{Config, Name};
 use crate::output;
 use crate::reconcile::{Changes, Collector};
 use crate::store::{Store, StoreError};
+use crate::time::now_millis;
 
 /// Notifications waiting to be written before the collections slow down.
 const QUEUE: usize = 1024;
@@ -23,7 +23,7 @@ const QUEUE: usize = 1024;
 pub struct Collection {
     /// Milliseconds since the Unix epoch of the last data.
     pub last_received: Option<u64>,
-    /// Why the last attempt failed, until data arrives again.
+    /// Why the last attempt failed, until the subscription works again.
     pub error: Option<String>,
 }
 
@@ -59,8 +59,10 @@ impl Node {
     /// Outside of a Tokio runtime.
     pub fn start(
         store: Store,
-        mut out: impl Write + Send + 'static,
+        out: impl Write + Send + 'static,
     ) -> (Arc<Self>, oneshot::Receiver<io::Error>) {
+        // Flushed at the end of each notification, not at each of its lines.
+        let mut out = io::BufWriter::new(out);
         let status = Arc::new(Mutex::new(Status::default()));
         let (notifications, mut received) = mpsc::channel::<TargetNotification>(QUEUE);
         let (failed, failure) = oneshot::channel();
@@ -70,8 +72,7 @@ impl Node {
         std::thread::spawn(move || {
             while let Some(item) = received.blocking_recv() {
                 update_collection(&seen, &item.target, &item.subscription_list, |c| {
-                    c.last_received = Some(now());
-                    c.error = None;
+                    c.last_received = Some(now_millis());
                 });
                 // `stdout` is the only kind of output so far, so writing once
                 // serves all of them.
@@ -82,13 +83,19 @@ impl Node {
             }
         });
 
-        let retried = status.clone();
-        let on_retry: OnRetry = Arc::new(move |target, list, error, delay| {
-            let error = describe(error);
-            eprintln!("{target}/{list}: {error}; retrying in {delay:.1?}");
-            update_collection(&retried, target, list, |c| c.error = Some(error));
+        let told = status.clone();
+        let on_event: OnEvent = Arc::new(move |target, list, event| {
+            let error = match event {
+                Event::Synced => None,
+                Event::Retrying { error, delay } => {
+                    let error = describe(error);
+                    eprintln!("{target}/{list}: {error}; retrying in {delay:.1?}");
+                    Some(error)
+                }
+            };
+            update_collection(&told, target, list, |c| c.error = error);
         });
-        let collector = Collector::new(Timing::default(), notifications, on_retry);
+        let collector = Collector::new(Timing::default(), notifications, on_event);
         let node = Arc::new(Self {
             state: Mutex::new(State { store, collector }),
             status,
@@ -98,14 +105,27 @@ impl Node {
     }
 
     /// The current configuration, secrets included.
-    pub fn config(&self) -> Config {
-        lock(&self.state).store.config().clone()
+    pub fn config(&self) -> Arc<Config> {
+        lock(&self.state).store.snapshot()
+    }
+
+    /// Reads the store while nothing changes it.
+    pub fn read<T>(&self, read: impl FnOnce(&Store) -> T) -> T {
+        read(&lock(&self.state).store)
     }
 
     /// Saves a change, then collects accordingly. See [`Store::update`].
-    pub fn update(&self, change: impl FnOnce(&mut Config)) -> Result<(), StoreError> {
+    ///
+    /// `prepare` sees the store as the change will find it, and can refuse it.
+    /// What it returns is given to `change`.
+    pub fn update<T, E: From<StoreError>>(
+        &self,
+        prepare: impl FnOnce(&Store) -> Result<T, E>,
+        change: impl FnOnce(&mut Config, T),
+    ) -> Result<(), E> {
         let mut state = lock(&self.state);
-        state.store.update(change)?;
+        let prepared = prepare(&state.store)?;
+        state.store.update(|config| change(config, prepared))?;
         self.reconcile(&mut state);
         Ok(())
     }
@@ -137,22 +157,29 @@ impl Node {
             let lists = status.targets.entry(target).or_default();
             lists.insert(list, Collection::default());
         }
-        status.invalid = invalid
+        let invalid: BTreeMap<_, _> = invalid
             .into_iter()
             .map(|(target, error)| (target, error.to_string()))
             .collect();
-        for (target, error) in &status.invalid {
-            eprintln!("{target}: not collected: {error}");
-        }
-        status.warnings = conflicts
+        let warnings: BTreeMap<_, Vec<_>> = conflicts
             .into_iter()
             .map(|(target, found)| (target, found.iter().map(ToString::to_string).collect()))
             .collect();
-        for (target, warnings) in &status.warnings {
-            for warning in warnings {
-                eprintln!("{target}: {warning}; the first one wins");
+        // Only what changed, not to repeat everything at each write.
+        for (target, error) in &invalid {
+            if status.invalid.get(target) != Some(error) {
+                eprintln!("{target}: not collected: {error}");
             }
         }
+        for (target, found) in &warnings {
+            if status.warnings.get(target) != Some(found) {
+                for warning in found {
+                    eprintln!("{target}: {warning}; the first one wins");
+                }
+            }
+        }
+        status.invalid = invalid;
+        status.warnings = warnings;
     }
 }
 
@@ -172,10 +199,4 @@ fn update_collection(
 /// Every change under these locks leaves a usable state, even after a panic.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }

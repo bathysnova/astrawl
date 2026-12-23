@@ -4,19 +4,16 @@
 //! changed, or a whole target whose connection did. A target is also restarted
 //! when its remaining lists call for less frequent pings.
 
+use crate::BoxError;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::collect::{Call, Connection, Login, OnRetry, Session, TargetNotification, Timing};
+use crate::collect::{Call, Connection, OnEvent, Session, TargetNotification, Timing};
 use crate::config::{Config, Name, ResolveError, ResolvedSubscriptionList, ResolvedTarget};
-use crate::connect::channel;
-
-type BoxError = Box<dyn Error + Send + Sync>;
 
 /// What applying a configuration did. A restarted subscription list is both
 /// stopped and started.
@@ -37,7 +34,7 @@ pub struct Changes {
 pub struct Collector {
     timing: Timing,
     notifications: mpsc::Sender<TargetNotification>,
-    on_retry: OnRetry,
+    on_event: OnEvent,
     targets: BTreeMap<Name, Target>,
 }
 
@@ -64,16 +61,16 @@ impl Drop for Task {
 }
 
 impl Collector {
-    /// What is collected goes to `notifications`, and failures to `on_retry`.
+    /// What is collected goes to `notifications`, and what else happens to `on_event`.
     pub fn new(
         timing: Timing,
         notifications: mpsc::Sender<TargetNotification>,
-        on_retry: OnRetry,
+        on_event: OnEvent,
     ) -> Self {
         Self {
             timing,
             notifications,
-            on_retry,
+            on_event,
             targets: BTreeMap::new(),
         }
     }
@@ -90,9 +87,10 @@ impl Collector {
     pub fn apply(&mut self, config: &Config) -> Changes {
         let mut changes = Changes::default();
         let mut previous = std::mem::take(&mut self.targets);
+        let mut resolver = config.resolver();
         for name in config.targets.keys() {
             let running = previous.remove(name);
-            let resolved = match config.resolve(name) {
+            let resolved = match resolver.resolve(name) {
                 Ok(resolved) => resolved,
                 Err(error) => {
                     if let Some(running) = running {
@@ -147,14 +145,9 @@ impl Collector {
                 if let Some(outdated) = outdated {
                     changes.stop(name, outdated.lists);
                 }
-                let (retry_max, longest) = watch::channel(resolved.retry_max);
+                let (session, retry_max) = Session::new(&resolved, keepalive)?;
                 Target {
-                    session: Session {
-                        channel: channel(&resolved.address, &resolved.transport, keepalive)?,
-                        connection: Arc::new(connection),
-                        login: Login::default(),
-                        retry_max: longest,
-                    },
+                    session,
                     retry_max,
                     ping_interval: keepalive.interval,
                     lists: BTreeMap::new(),
@@ -193,10 +186,10 @@ impl Collector {
             self.timing.clone(),
             self.notifications.clone(),
         );
-        let on_retry = self.on_retry.clone();
+        let on_event = self.on_event.clone();
         let task = tokio::spawn(async move {
             // Only ends once a `Once` list is served, or if nobody reads.
-            let _ = call.keep(Some(on_retry)).await;
+            let _ = call.keep(Some(on_event)).await;
         });
         List {
             running: list,

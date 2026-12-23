@@ -1,13 +1,13 @@
 //! Applies the inheritance rules to obtain what a target actually does.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use super::{Config, Mode, Name, Settings, SubscriptionList, SubscriptionMode, Target};
-use crate::connect::{Credentials, Transport};
+use super::{Account, Config, Mode, Name, Settings, SubscriptionList, SubscriptionMode, Target};
+use crate::connect::Transport;
 use crate::defaults;
 use crate::path;
 use crate::proto::gnmi::{Encoding, Path};
@@ -22,7 +22,7 @@ pub struct ResolvedTarget {
     /// Verified TLS unless configured otherwise.
     pub transport: Transport,
     /// Sent to the target when set.
-    pub credentials: Option<Credentials>,
+    pub credentials: Option<Account>,
     /// `PROTO` unless configured otherwise.
     pub encoding: Encoding,
     /// Longest delay before reconnecting.
@@ -190,41 +190,65 @@ impl Config {
     /// Templates which disagree do not prevent it: see
     /// [`ResolvedTarget::conflicts`].
     pub fn resolve(&self, target_name: &str) -> Result<ResolvedTarget, ResolveError> {
+        self.resolver().resolve(target_name)
+    }
+
+    /// To resolve many targets, doing the work they share once.
+    pub(crate) fn resolver(&self) -> Resolver<'_> {
+        Resolver {
+            config: self,
+            lists: BTreeMap::new(),
+            transports: Vec::new(),
+        }
+    }
+}
+
+/// The prefix and paths of a subscription list, or what is wrong with them.
+type Parsed = Result<(Option<Path>, Vec<Path>), Vec<ResolveError>>;
+
+/// Resolves targets of one configuration, parsing each subscription list and
+/// checking each transport only once.
+pub(crate) struct Resolver<'a> {
+    config: &'a Config,
+    lists: BTreeMap<Name, Parsed>,
+    transports: Vec<(Transport, Vec<ResolveError>)>,
+}
+
+impl Resolver<'_> {
+    /// Same as [`Config::resolve`].
+    pub(crate) fn resolve(&mut self, target_name: &str) -> Result<ResolvedTarget, ResolveError> {
         self.evaluate(target_name).map_err(|errors| {
             let unknown = || ResolveError::UnknownTarget(target_name.to_owned());
             errors.into_iter().next().unwrap_or_else(unknown)
         })
     }
 
-    /// Same as [`Config::resolve`], with everything wrong with the target rather
+    /// Same as [`Resolver::resolve`], with everything wrong with the target rather
     /// than the first problem, so that repairing one does not seem to add another.
-    fn evaluate(&self, target_name: &str) -> Result<ResolvedTarget, Vec<ResolveError>> {
-        let Some(target) = self.targets.get(target_name) else {
+    fn evaluate(&mut self, target_name: &str) -> Result<ResolvedTarget, Vec<ResolveError>> {
+        let config = self.config;
+        let Some(target) = config.targets.get(target_name) else {
             return Err(vec![ResolveError::UnknownTarget(target_name.to_owned())]);
         };
         let mut errors = Vec::new();
         let mut conflicts = Vec::new();
-        let layers = Layers::new(self, target, &mut errors);
+        let layers = Layers::new(config, target, &mut errors);
 
         let port = layers.value("port", |s| &s.port, &mut conflicts);
         let transport = layers
             .value("transport", |s| &s.transport, &mut conflicts)
             .unwrap_or(defaults::TRANSPORT);
-        keep(&mut errors, check_transport(&transport));
-        let account = layers.value("credentials", |s| &s.credentials, &mut conflicts);
-        let credentials = account.and_then(|account| {
-            let Some(password) = account.password.expose() else {
-                errors.push(ResolveError::InvalidSetting {
-                    setting: "password",
-                    reason: "it is sealed, give its value".to_owned(),
-                });
-                return None;
-            };
-            Some(Credentials {
-                username: account.username.clone(),
-                password: password.to_owned(),
-            })
-        });
+        errors.extend(self.transport_errors(&transport));
+        let credentials = layers.value("credentials", |s| &s.credentials, &mut conflicts);
+        if credentials
+            .as_ref()
+            .is_some_and(|account| account.password.expose().is_none())
+        {
+            errors.push(ResolveError::InvalidSetting {
+                setting: "password",
+                reason: "it is sealed, give its value".to_owned(),
+            });
+        }
         if credentials.is_some() && matches!(transport, Transport::Plaintext) {
             errors.push(ResolveError::CredentialsInPlaintext);
         }
@@ -234,10 +258,13 @@ impl Config {
         if names.is_empty() {
             errors.push(ResolveError::NoSubscriptionList);
         }
-        let subscription_lists: Vec<_> = names
-            .into_iter()
-            .filter_map(|name| keep(&mut errors, self.resolve_subscription_list(name, &outputs)))
-            .collect();
+        let mut subscription_lists = Vec::new();
+        for name in names {
+            match self.subscription_list(name, &outputs) {
+                Ok(list) => subscription_lists.push(list),
+                Err(wrong) => errors.extend(wrong),
+            }
+        }
 
         if port == Some(0) {
             errors.push(invalid_port());
@@ -272,34 +299,56 @@ impl Config {
         }
     }
 
-    fn resolve_subscription_list(
-        &self,
+    fn subscription_list(
+        &mut self,
         name: Name,
         target_outputs: &BTreeSet<Name>,
-    ) -> Result<ResolvedSubscriptionList, ResolveError> {
-        let subscription_list = find(&self.subscription_lists, "subscription list", &name)?;
-        let (prefix, paths) = check_list(&name, subscription_list)?;
-
-        let outputs = if subscription_list.outputs.is_empty() {
+    ) -> Result<ResolvedSubscriptionList, Vec<ResolveError>> {
+        let config = self.config;
+        let list = find(&config.subscription_lists, "subscription list", &name)
+            .map_err(|error| vec![error])?;
+        let outputs = if list.outputs.is_empty() {
             target_outputs.clone()
         } else {
-            subscription_list.outputs.clone()
+            list.outputs.clone()
         };
+        let mut errors = Vec::new();
         if outputs.is_empty() {
-            return Err(ResolveError::NoOutput(name));
+            errors.push(ResolveError::NoOutput(name.clone()));
         }
         for output in &outputs {
-            find(&self.outputs, "output", output)?;
+            keep(&mut errors, find(&config.outputs, "output", output));
         }
+        match self.parsed(&name, list) {
+            Ok((prefix, paths)) if errors.is_empty() => Ok(ResolvedSubscriptionList {
+                prefix: prefix.clone(),
+                paths: paths.clone(),
+                mode: list.mode,
+                updates_only: list.updates_only,
+                outputs,
+                name,
+            }),
+            Ok(_) => Err(errors),
+            Err(wrong) => {
+                errors.extend(wrong.iter().cloned());
+                Err(errors)
+            }
+        }
+    }
 
-        Ok(ResolvedSubscriptionList {
-            name,
-            prefix,
-            paths,
-            mode: subscription_list.mode,
-            updates_only: subscription_list.updates_only,
-            outputs,
-        })
+    fn parsed(&mut self, name: &str, list: &SubscriptionList) -> &Parsed {
+        self.lists
+            .entry(name.to_owned())
+            .or_insert_with(|| check_list(name, list))
+    }
+
+    fn transport_errors(&mut self, transport: &Transport) -> Vec<ResolveError> {
+        if let Some((_, errors)) = self.transports.iter().find(|(known, _)| known == transport) {
+            return errors.clone();
+        }
+        let errors = check_transport(transport);
+        self.transports.push((transport.clone(), errors.clone()));
+        errors
     }
 }
 
@@ -309,42 +358,47 @@ fn keep<T>(errors: &mut Vec<ResolveError>, result: Result<T, ResolveError>) -> O
 }
 
 /// What a subscription list sends, checked on its own: used or not.
-fn check_list(
-    name: &str,
-    list: &SubscriptionList,
-) -> Result<(Option<Path>, Vec<Path>), ResolveError> {
+fn check_list(name: &str, list: &SubscriptionList) -> Parsed {
     let invalid = |reason: String| ResolveError::InvalidSubscriptionList {
         name: name.to_owned(),
         reason,
     };
+    let mut reasons = Vec::new();
     if list.paths.is_empty() {
-        return Err(invalid("no path".to_owned()));
+        reasons.push("no path".to_owned());
     }
-    let ineffective = match list.mode {
-        Mode::Once if list.updates_only => Some("ONCE with updates_only returns no data"),
+    match list.mode {
+        Mode::Once if list.updates_only => {
+            reasons.push("ONCE with updates_only returns no data".to_owned());
+        }
         Mode::Stream(SubscriptionMode::Sample {
             sample_interval, ..
-        }) if sample_interval.is_zero() => Some("the sample interval is zero"),
+        }) if sample_interval.is_zero() => reasons.push("the sample interval is zero".to_owned()),
         Mode::Stream(SubscriptionMode::Sample {
             suppress_redundant: false,
             heartbeat_interval: Some(_),
             ..
-        }) => Some("a sampled heartbeat_interval needs suppress_redundant"),
-        _ => None,
-    };
-    if let Some(reason) = ineffective {
-        return Err(invalid(reason.to_owned()));
+        }) => reasons.push("a sampled heartbeat_interval needs suppress_redundant".to_owned()),
+        _ => {}
     }
-    parse_paths(list).map_err(invalid)
+    match parse_paths(list) {
+        Ok(parsed) if reasons.is_empty() => Ok(parsed),
+        parsed => {
+            reasons.extend(parsed.err().into_iter().flatten());
+            Err(reasons.into_iter().map(invalid).collect())
+        }
+    }
 }
 
-fn check_transport(transport: &Transport) -> Result<(), ResolveError> {
-    transport
-        .check()
-        .map_err(|reason| ResolveError::InvalidSetting {
+fn check_transport(transport: &Transport) -> Vec<ResolveError> {
+    let reasons = transport.check().err().unwrap_or_default();
+    reasons
+        .into_iter()
+        .map(|reason| ResolveError::InvalidSetting {
             setting: "transport",
             reason,
         })
+        .collect()
 }
 
 fn check_retry_max(retry_max: Duration) -> Result<(), ResolveError> {
@@ -392,19 +446,23 @@ impl Config {
                 error,
             }));
         };
+        let mut resolver = self.resolver();
         for (name, template) in &self.templates {
             report(format!("template {name}"), self.settings_errors(template));
         }
         for (name, list) in &self.subscription_lists {
-            let mut errors = Vec::new();
-            keep(&mut errors, check_list(name, list));
+            let mut errors = resolver
+                .parsed(name, list)
+                .clone()
+                .err()
+                .unwrap_or_default();
             for output in &list.outputs {
                 keep(&mut errors, find(&self.outputs, "output", output));
             }
             report(format!("subscription list {name}"), errors);
         }
         for name in self.targets.keys() {
-            let errors = match self.evaluate(name) {
+            let errors = match resolver.evaluate(name) {
                 Ok(resolved) => resolved.conflicts,
                 Err(errors) => errors,
             };
@@ -429,7 +487,7 @@ impl Config {
             errors.push(invalid_port());
         }
         if let Some(transport) = &settings.transport {
-            keep(&mut errors, check_transport(transport));
+            errors.extend(check_transport(transport));
         }
         if let Some(retry_max) = settings.retry_max {
             keep(&mut errors, check_retry_max(retry_max));
@@ -438,37 +496,44 @@ impl Config {
     }
 }
 
-/// The prefix and paths to send, or what is wrong with them.
-fn parse_paths(list: &SubscriptionList) -> Result<(Option<Path>, Vec<Path>), String> {
+/// The prefix and paths to send, or everything wrong with them.
+fn parse_paths(list: &SubscriptionList) -> Result<(Option<Path>, Vec<Path>), Vec<String>> {
     // The origin goes on the prefix when there is one, else on each path.
     let origin = list.origin.clone().unwrap_or_default();
     let (prefix_origin, path_origin) = match list.prefix {
         Some(_) => (origin, String::new()),
         None => (String::new(), origin),
     };
-    let parse = |text: &String, origin: &String| {
-        let elem = path::parse(text).map_err(|e| format!("{text}: {e}"))?;
-        Ok::<_, String>(Path {
+    let mut wrong = Vec::new();
+    let mut parse = |text: &String, origin: &String| match path::parse(text) {
+        Ok(elem) => Some(Path {
             origin: origin.clone(),
             elem,
             ..Default::default()
-        })
+        }),
+        Err(error) => {
+            wrong.push(format!("{text}: {error}"));
+            None
+        }
     };
     let prefix = list
         .prefix
         .as_ref()
-        .map(|text| parse(text, &prefix_origin))
-        .transpose()?;
+        .and_then(|text| parse(text, &prefix_origin));
     let paths = list
         .paths
         .iter()
-        .map(|text| parse(text, &path_origin))
-        .collect::<Result<_, _>>()?;
-    Ok((prefix, paths))
+        .filter_map(|text| parse(text, &path_origin))
+        .collect();
+    if wrong.is_empty() {
+        Ok((prefix, paths))
+    } else {
+        Err(wrong)
+    }
 }
 
 fn find<'a, T>(
-    objects: &'a std::collections::BTreeMap<Name, T>,
+    objects: &'a BTreeMap<Name, T>,
     kind: &'static str,
     name: &str,
 ) -> Result<&'a T, ResolveError> {

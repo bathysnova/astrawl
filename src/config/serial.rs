@@ -16,7 +16,7 @@ pub(super) mod duration {
 
     pub fn serialize<S: Serializer>(value: &Duration, to: S) -> Result<S::Ok, S::Error> {
         // gNMI intervals are 64-bit nanoseconds.
-        to.serialize_u64(u64::try_from(value.as_nanos()).unwrap_or(u64::MAX))
+        to.serialize_u64(crate::duration::nanos(*value))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Duration, D::Error> {
@@ -69,4 +69,18 @@ pub(super) mod optional_encoding {
             })
             .transpose()
     }
+}
+
+/// A subscription mode, whose name alone stands for its default settings.
+pub(super) fn subscription_mode<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> Result<super::SubscriptionMode, D::Error> {
+    use serde::{Deserialize, de::Error};
+    use serde_json::{Value, json};
+
+    let mut written = Value::deserialize(from)?;
+    if let Some(name @ ("ON_CHANGE" | "SAMPLE")) = written.as_str() {
+        written = json!({ name: {} });
+    }
+    super::SubscriptionMode::deserialize(written).map_err(D::Error::custom)
 }

@@ -198,3 +198,24 @@ async fn a_node_which_is_not_there_is_reported() {
 
     assert!(error.contains("cannot reach the node"), "{error}");
 }
+
+#[tokio::test]
+async fn a_tls_flag_keeps_the_other_tls_settings() {
+    let fake = FakeTarget::start_secure().await;
+    let directory = Directory::new();
+    let node = TestNode::start(&directory.0).await;
+    let cli = Cli::new(&node, &directory);
+    configure(&cli, &fake).await;
+
+    cli.ok("template set lab --tls-server-name localhost").await;
+
+    let template = cli.json("template show lab").await;
+    assert_eq!(
+        template["transport"]["tls"]["server_name"],
+        json!("localhost")
+    );
+    assert_eq!(
+        template["transport"]["tls"]["verification"],
+        json!("disabled")
+    );
+}

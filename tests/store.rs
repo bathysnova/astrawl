@@ -241,12 +241,12 @@ fn a_directory_has_a_single_user() {
 fn another_format_is_refused() {
     let directory = Directory::new();
     filled(&directory);
-    let saved = directory.saved().replace("\"format\": 1", "\"format\": 2");
+    let saved = directory.saved().replace("\"format\": 2", "\"format\": 3");
     fs::write(directory.0.join("config.json"), saved).unwrap();
 
     let result = Store::open(&directory.0, None);
 
-    assert!(matches!(result, Err(StoreError::UnsupportedFormat(2))));
+    assert!(matches!(result, Err(StoreError::UnsupportedFormat(3))));
 }
 
 #[test]
@@ -396,4 +396,28 @@ fn disagreeing_templates_cannot_be_written() {
     });
 
     assert!(matches!(result, Err(StoreError::Invalid(_))));
+}
+
+#[test]
+fn everything_wrong_is_found_so_that_repairs_go_one_at_a_time() {
+    let directory = Directory::new();
+    drop(filled(&directory));
+    // As concurrent deletions on two nodes could leave it.
+    let mut saved: Value = serde_json::from_str(&directory.saved()).unwrap();
+    saved["subscription_lists"]["system"]["value"]["paths"] = serde_json::json!(["/a[", "/b["]);
+    saved["subscription_lists"]["system"]["value"]["outputs"] = serde_json::json!(["gone", "lost"]);
+    std::fs::write(directory.0.join("config.json"), saved.to_string()).unwrap();
+    let mut store = directory.open();
+
+    store
+        .update(|config| {
+            config.outputs.insert("gone".to_owned(), Output::Stdout);
+        })
+        .expect("one missing output repaired");
+    store
+        .update(|config| {
+            let list = config.subscription_lists.get_mut("system").unwrap();
+            list.paths = vec!["/a".to_owned(), "/b[".to_owned()];
+        })
+        .expect("one path repaired");
 }

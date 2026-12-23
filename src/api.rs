@@ -6,36 +6,47 @@
 //! are applied, and `/v1/status` how the collections go.
 //!
 //! Secrets are never returned: they read `{"sealed": ""}`, which keeps the
-//! stored one when sent back.
+//! stored one when sent back. The token is that of an administrator: it can
+//! point a target anywhere, which then receives its password.
+//!
+//! Objects are read with their version as `ETag`. A write can require it with
+//! `If-Match`, or that there is no object yet with `If-None-Match: *`.
 
+mod client;
+mod precondition;
 mod security;
 
 use std::collections::BTreeMap;
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::io;
 use std::sync::Arc;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinError;
+use tokio::time::sleep;
 
-use crate::config::{Config, Name, Output, Settings, SubscriptionList, Target};
-use crate::connect::Transport;
+use crate::config::{Name, Object, Output, Settings, SubscriptionList, Target};
+use crate::defaults;
+use crate::duration::nanos;
 use crate::node::Node;
 use crate::store::StoreError;
+use precondition::{Precondition, etag};
 
-pub use security::{Identity, TOKEN_FILE};
+pub use client::{Answer, Client};
+pub use security::{CERTIFICATE_FILE, Identity, TOKEN_FILE};
 
-/// Serves the API until `shutdown` completes.
+/// Serves the API until `shutdown` completes, then for the requests in progress,
+/// which get [`defaults::API_SHUTDOWN_TIMEOUT`] to end.
 pub async fn serve(
     listener: TcpListener,
     identity: &Identity,
@@ -43,19 +54,33 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     let listener = security::TlsListener::new(listener, identity)?;
-    axum::serve(listener, router(node, &identity.token))
-        .with_graceful_shutdown(shutdown)
-        .await
+    let (stopping, stopped) = oneshot::channel();
+    let server =
+        axum::serve(listener, router(node, &identity.token)).with_graceful_shutdown(async move {
+            shutdown.await;
+            let _ = stopping.send(());
+        });
+    tokio::select! {
+        served = server.into_future() => served,
+        // A client which never finishes its request must not hold the node.
+        () = async {
+            if stopped.await.is_ok() {
+                sleep(defaults::API_SHUTDOWN_TIMEOUT).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => Ok(()),
+    }
 }
 
 fn router(node: Arc<Node>, token: &str) -> Router {
     let router = Router::new()
         .route("/v1/status", get(status))
         .route("/v1/targets/{name}/resolved", get(resolved));
-    let router = objects::<Settings>(router, "templates");
-    let router = objects::<Target>(router, "targets");
-    let router = objects::<SubscriptionList>(router, "subscription-lists");
-    let router = objects::<Output>(router, "outputs");
+    let router = objects::<Settings>(router);
+    let router = objects::<Target>(router);
+    let router = objects::<SubscriptionList>(router);
+    let router = objects::<Output>(router);
     let authorization: Arc<str> = format!("Bearer {token}").into();
     router
         .fallback(|| async { ApiError::not_found("no such resource") })
@@ -77,63 +102,13 @@ async fn authenticate(State(expected): State<Arc<str>>, request: Request, next: 
     }
 }
 
-/// A kind of configuration object.
-trait Object: Clone + Serialize + DeserializeOwned + Send + Sync + 'static {
-    fn all(config: &Config) -> &BTreeMap<Name, Self>;
-    fn all_mut(config: &mut Config) -> &mut BTreeMap<Name, Self>;
-    /// The part which may hold secrets.
-    fn settings_mut(&mut self) -> Option<&mut Settings> {
-        None
-    }
-}
-
-impl Object for Settings {
-    fn all(config: &Config) -> &BTreeMap<Name, Self> {
-        &config.templates
-    }
-    fn all_mut(config: &mut Config) -> &mut BTreeMap<Name, Self> {
-        &mut config.templates
-    }
-    fn settings_mut(&mut self) -> Option<&mut Settings> {
-        Some(self)
-    }
-}
-
-impl Object for Target {
-    fn all(config: &Config) -> &BTreeMap<Name, Self> {
-        &config.targets
-    }
-    fn all_mut(config: &mut Config) -> &mut BTreeMap<Name, Self> {
-        &mut config.targets
-    }
-    fn settings_mut(&mut self) -> Option<&mut Settings> {
-        Some(&mut self.settings)
-    }
-}
-
-impl Object for SubscriptionList {
-    fn all(config: &Config) -> &BTreeMap<Name, Self> {
-        &config.subscription_lists
-    }
-    fn all_mut(config: &mut Config) -> &mut BTreeMap<Name, Self> {
-        &mut config.subscription_lists
-    }
-}
-
-impl Object for Output {
-    fn all(config: &Config) -> &BTreeMap<Name, Self> {
-        &config.outputs
-    }
-    fn all_mut(config: &mut Config) -> &mut BTreeMap<Name, Self> {
-        &mut config.outputs
-    }
-}
-
-fn objects<T: Object>(router: Router<Arc<Node>>, kind: &str) -> Router<Arc<Node>> {
-    router.route(&format!("/v1/{kind}"), get(list::<T>)).route(
-        &format!("/v1/{kind}/{{name}}"),
-        get(read::<T>).put(write::<T>).delete(delete::<T>),
-    )
+fn objects<T: Object>(router: Router<Arc<Node>>) -> Router<Arc<Node>> {
+    router
+        .route(&format!("/v1/{}", T::PATH), get(list::<T>))
+        .route(
+            &format!("/v1/{}/{{name}}", T::PATH),
+            get(read::<T>).put(write::<T>).delete(delete::<T>),
+        )
 }
 
 fn redacted<T: Object>(mut object: T) -> T {
@@ -156,44 +131,74 @@ async fn read<T: Object>(
     State(node): State<Arc<Node>>,
     Path(name): Path<Name>,
 ) -> Result<Response, ApiError> {
-    let config = node.config();
-    let object = T::all(&config)
-        .get(&name)
-        .ok_or_else(|| ApiError::not_found("no such object"))?;
-    Ok(Json(redacted(object.clone())).into_response())
+    let found = node.read(|store| {
+        let object = T::all(store.config()).get(&name)?.clone();
+        Some((object, store.version::<T>(&name)?))
+    });
+    let (object, version) = found.ok_or_else(|| ApiError::not_found("no such object"))?;
+    Ok(([(header::ETAG, etag(version))], Json(redacted(object))).into_response())
 }
 
 async fn write<T: Object>(
     State(node): State<Arc<Node>>,
     Path(name): Path<Name>,
+    headers: HeaderMap,
     body: Result<Json<T>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let Json(mut object) =
         body.map_err(|rejection| ApiError(StatusCode::BAD_REQUEST, rejection.body_text()))?;
-    node.update(|config| {
-        let objects = T::all_mut(config);
-        let old = objects.get(&name).cloned();
-        if let (Some(new), Some(mut old)) = (object.settings_mut(), old)
-            && let Some(old) = old.settings_mut()
-        {
-            new.restore_secrets(old);
-        }
-        objects.insert(name, object);
-    })?;
+    let precondition = Precondition::read(&headers)?;
+    blocking(move || {
+        node.update(
+            |store| {
+                precondition.check(store.version::<T>(&name))?;
+                let old = T::all(store.config()).get(&name).cloned();
+                if let (Some(new), Some(mut old)) = (object.settings_mut(), old)
+                    && let Some(old) = old.settings_mut()
+                {
+                    new.restore_secrets(old);
+                }
+                Ok((name, object))
+            },
+            |config, (name, object)| {
+                T::all_mut(config).insert(name, object);
+            },
+        )
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn delete<T: Object>(
     State(node): State<Arc<Node>>,
     Path(name): Path<Name>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    let mut found = false;
-    node.update(|config| found = T::all_mut(config).remove(&name).is_some())?;
-    if found {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::not_found("no such object"))
-    }
+    let precondition = Precondition::read(&headers)?;
+    blocking(move || {
+        node.update(
+            |store| {
+                precondition.check(store.version::<T>(&name))?;
+                if !T::all(store.config()).contains_key(&name) {
+                    return Err(ApiError::not_found("no such object"));
+                }
+                Ok(name)
+            },
+            |config, name| {
+                T::all_mut(config).remove(&name);
+            },
+        )
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Runs a change away from the threads serving requests, as it writes to disk.
+async fn blocking(
+    change: impl FnOnce() -> Result<(), ApiError> + Send + 'static,
+) -> Result<(), ApiError> {
+    let failed = |e: JoinError| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    tokio::task::spawn_blocking(change).await.map_err(failed)?
 }
 
 async fn status(State(node): State<Arc<Node>>) -> Response {
@@ -211,12 +216,8 @@ async fn resolved(
     let target = config
         .resolve(&name)
         .map_err(|error| ApiError(StatusCode::CONFLICT, error.to_string()))?;
-    let mut transport = Settings {
-        transport: Some(target.transport),
-        ..Default::default()
-    };
+    let mut transport = target.transport;
     transport.redact();
-    let transport: Option<Transport> = transport.transport;
     let lists: Vec<_> = target
         .subscription_lists
         .iter()
@@ -228,6 +229,8 @@ async fn resolved(
                 .collect();
             json!({
                 "name": list.name,
+                "origin": list.prefix.iter().chain(&list.paths).map(|p| &p.origin)
+                    .find(|origin| !origin.is_empty()),
                 "mode": list.mode,
                 "paths": paths,
                 "updates_only": list.updates_only,
@@ -240,7 +243,7 @@ async fn resolved(
         "transport": transport,
         "username": target.credentials.map(|c| c.username),
         "encoding": target.encoding.as_str_name(),
-        "retry_max": u64::try_from(target.retry_max.as_nanos()).unwrap_or(u64::MAX),
+        "retry_max": nanos(target.retry_max),
         "subscription_lists": lists,
         "conflicts": target.conflicts.iter().map(ToString::to_string).collect::<Vec<_>>(),
     })))

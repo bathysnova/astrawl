@@ -1,15 +1,12 @@
 //! Encrypts the secrets of the configuration with AES-256-GCM.
 
-use std::fs;
-use std::io;
 use std::path::Path;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
-use super::{StoreError, write_atomically};
-use crate::config::Secret;
+use super::{StoreError, read_optional, write_atomically};
 
 const KEY_LEN: usize = 32;
 
@@ -24,10 +21,8 @@ impl Key {
 
     /// Reads a base64 key of 32 bytes, if the file exists.
     pub(super) fn read(path: &Path) -> Result<Option<Self>, StoreError> {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(StoreError::Io(path.to_owned(), error)),
+        let Some(text) = read_optional(path)? else {
+            return Ok(None);
         };
         let bytes = STANDARD
             .decode(text.trim())
@@ -49,12 +44,9 @@ impl Key {
         Self::new(&bytes)
     }
 
-    /// Encrypts a secret in clear. `place` names where it is kept: it opens
-    /// nowhere else, so that it cannot be moved to another target.
-    pub(super) fn seal(&self, place: &str, secret: &mut Secret) -> Result<(), StoreError> {
-        let Some(clear) = secret.expose() else {
-            return Ok(());
-        };
+    /// Encrypts a text. `place` names where it is kept: it opens nowhere else,
+    /// so that a secret cannot be moved to another target.
+    pub(super) fn seal(&self, place: &str, clear: &str) -> Result<String, StoreError> {
         let mut data = clear.as_bytes().to_vec();
         let nonce = self
             .0
@@ -62,15 +54,11 @@ impl Key {
             .map_err(|_| StoreError::Encryption)?;
         let mut sealed = nonce.as_ref().to_vec();
         sealed.extend(data);
-        *secret = Secret::from_sealed(STANDARD.encode(sealed));
-        Ok(())
+        Ok(STANDARD.encode(sealed))
     }
 
-    /// Decrypts a secret sealed for `place`.
-    pub(super) fn open(&self, place: &str, secret: &mut Secret) -> Result<(), StoreError> {
-        let Some(sealed) = secret.sealed() else {
-            return Ok(());
-        };
+    /// Decrypts what [`Key::seal`] produced for `place`.
+    pub(super) fn open(&self, place: &str, sealed: &str) -> Result<String, StoreError> {
         let mut data = STANDARD.decode(sealed).map_err(|_| StoreError::WrongKey)?;
         if data.len() < NONCE_LEN {
             return Err(StoreError::WrongKey);
@@ -81,8 +69,6 @@ impl Key {
             .0
             .open_in_place(nonce, Aad::from(place.as_bytes()), &mut encrypted)
             .map_err(|_| StoreError::WrongKey)?;
-        let clear = std::str::from_utf8(clear).map_err(|_| StoreError::WrongKey)?;
-        *secret = Secret::new(clear);
-        Ok(())
+        String::from_utf8(clear.to_vec()).map_err(|_| StoreError::WrongKey)
     }
 }

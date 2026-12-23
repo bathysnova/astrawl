@@ -9,7 +9,7 @@ pub mod node;
 pub mod proxy;
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,6 +46,7 @@ pub struct FakeTarget {
     changes: watch::Sender<()>,
     requests: Requests,
     refused: Refused,
+    revoked: Arc<AtomicBool>,
     server: JoinHandle<()>,
     ca_certificate: Option<String>,
     /// Certificate and key signed by the authority of a secure target.
@@ -111,12 +112,14 @@ impl FakeTarget {
         let (changes, _) = watch::channel(());
         let requests = Requests::default();
         let refused = Refused::default();
+        let revoked = Arc::<AtomicBool>::default();
         let service = GNmiServer::new(Service {
             cut: cut.clone(),
             muted: muted.clone(),
             changes: changes.clone(),
             requests: requests.clone(),
             refused: refused.clone(),
+            revoked: revoked.clone(),
             require_credentials,
         });
         let server = tokio::spawn(async move {
@@ -133,6 +136,7 @@ impl FakeTarget {
             changes,
             requests,
             refused,
+            revoked,
             server,
             ca_certificate,
             client_identity,
@@ -162,6 +166,11 @@ impl FakeTarget {
     /// How many calls were refused for their credentials.
     pub fn refused_logins(&self) -> usize {
         self.refused.load(Ordering::SeqCst)
+    }
+
+    /// Refuses [`PASSWORD`] from now on, as after changing it on the device.
+    pub fn revoke_password(&self) {
+        self.revoked.store(true, Ordering::SeqCst);
     }
 
     /// Makes every `ON_CHANGE` subscription send its next sample.
@@ -194,6 +203,7 @@ struct Service {
     changes: watch::Sender<()>,
     requests: Requests,
     refused: Refused,
+    revoked: Arc<AtomicBool>,
     require_credentials: bool,
 }
 
@@ -231,7 +241,9 @@ impl GNmi for Service {
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         let sent = |key| request.metadata().get(key).and_then(|v| v.to_str().ok());
         if self.require_credentials
-            && (sent("username") != Some(USERNAME) || sent("password") != Some(PASSWORD))
+            && (self.revoked.load(Ordering::SeqCst)
+                || sent("username") != Some(USERNAME)
+                || sent("password") != Some(PASSWORD))
         {
             self.refused.fetch_add(1, Ordering::SeqCst);
             return Err(Status::unauthenticated("wrong username or password"));

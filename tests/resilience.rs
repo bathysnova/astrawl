@@ -5,9 +5,9 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use astrawl::collect::{OnRetry, TargetNotification, Timing, collect_target};
-use astrawl::config::{Mode, ResolvedTarget, SubscriptionMode};
-use astrawl::connect::{Credentials, Transport, Verification};
+use astrawl::collect::{Event, OnEvent, TargetNotification, Timing, collect_target};
+use astrawl::config::{Account, Mode, ResolvedTarget, Secret, SubscriptionMode};
+use astrawl::connect::{Transport, Verification};
 use astrawl::proto::gnmi::typed_value;
 use support::client::{FAST_SAMPLE, subscription_list, target};
 use support::proxy::Proxy;
@@ -45,15 +45,17 @@ fn impatient() -> Timing {
 fn start(target: ResolvedTarget, timing: Timing) -> Collector {
     let (sender, notifications) = mpsc::channel(1024);
     let (retried, retries) = mpsc::unbounded_channel();
-    let on_retry: OnRetry = Arc::new(move |_, subscription_list, error, delay| {
-        let _ = retried.send(Retry {
-            subscription_list: subscription_list.to_owned(),
-            error: error.to_string(),
-            delay,
-        });
+    let on_event: OnEvent = Arc::new(move |_, subscription_list, event| {
+        if let Event::Retrying { error, delay } = event {
+            let _ = retried.send(Retry {
+                subscription_list: subscription_list.to_owned(),
+                error: error.to_string(),
+                delay,
+            });
+        }
     });
     tokio::spawn(async move {
-        collect_target(Arc::new(target), timing, sender, on_retry)
+        collect_target(Arc::new(target), timing, sender, on_event)
             .await
             .map_err(|e| e.to_string())
     });
@@ -209,9 +211,9 @@ async fn a_wrong_password_waits_the_longest_delay() {
         server_name: None,
         identity: None,
     };
-    target.credentials = Some(Credentials {
+    target.credentials = Some(Account {
         username: USERNAME.to_owned(),
-        password: "wrong".to_owned(),
+        password: Secret::new("wrong"),
     });
     target
         .subscription_lists
@@ -225,6 +227,35 @@ async fn a_wrong_password_waits_the_longest_delay() {
     for retry in [first, second] {
         assert!(retry.delay > Duration::from_secs(60), "{:?}", retry.delay);
     }
+    assert_eq!(fake.refused_logins(), 1);
+}
+
+#[tokio::test]
+async fn a_password_revoked_later_is_tried_once() {
+    let fake = FakeTarget::start_secure().await;
+    let mut target = target(fake.address(), FAST_SAMPLE);
+    target.transport = Transport::Tls {
+        verification: Verification::Disabled,
+        server_name: None,
+        identity: None,
+    };
+    target.credentials = Some(Account {
+        username: USERNAME.to_owned(),
+        password: Secret::new(PASSWORD),
+    });
+    for name in ["second", "third", "fourth"] {
+        let list = subscription_list(name, "/other", FAST_SAMPLE);
+        target.subscription_lists.push(list);
+    }
+    let mut collector = start(target, timing());
+    collector.wait_for_subscription().await;
+    // Time for every list to be served.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    fake.revoke_password();
+    fake.disconnect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
     assert_eq!(fake.refused_logins(), 1);
 }
 
@@ -255,9 +286,9 @@ async fn a_stuck_tls_handshake_is_abandoned() {
         server_name: None,
         identity: None,
     };
-    target.credentials = Some(Credentials {
+    target.credentials = Some(Account {
         username: USERNAME.to_owned(),
-        password: PASSWORD.to_owned(),
+        password: Secret::new(PASSWORD),
     });
     let mut collector = start(target, timing());
 

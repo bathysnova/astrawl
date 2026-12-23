@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use astrawl::collect::{CollectError, TargetNotification, Timing, attempt_target};
-use astrawl::config::{Mode, ResolvedTarget, Secret, SubscriptionMode};
-use astrawl::connect::{ClientIdentity, Credentials, Transport, Verification};
+use astrawl::config::{Account, Mode, ResolvedTarget, Secret, SubscriptionMode};
+use astrawl::connect::{ClientIdentity, Transport, Verification};
 use astrawl::output;
 use astrawl::proto::gnmi::{
     SubscriptionMode as ProtoSubscriptionMode, subscription_list, typed_value,
@@ -186,9 +186,9 @@ fn authority(fake: &FakeTarget) -> Verification {
 fn secure_target(fake: &FakeTarget, password: &str) -> ResolvedTarget {
     ResolvedTarget {
         transport: tls(authority(fake), None),
-        credentials: Some(Credentials {
+        credentials: Some(Account {
             username: USERNAME.to_owned(),
-            password: password.to_owned(),
+            password: Secret::new(password),
         }),
         ..target(fake.address(), Mode::Once)
     }
@@ -265,10 +265,10 @@ async fn mutual_tls_requires_the_client_certificate() {
 
 #[test]
 fn the_password_is_not_printed() {
-    let credentials = Credentials {
+    let account = Account {
         username: USERNAME.to_owned(),
-        password: PASSWORD.to_owned(),
+        password: Secret::new(PASSWORD),
     };
 
-    assert!(!format!("{credentials:?}").contains(PASSWORD));
+    assert!(!format!("{account:?}").contains(PASSWORD));
 }

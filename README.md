@@ -15,7 +15,9 @@ A clustered gNMI collector written in Rust.
 - **One configuration.** Persistent, identical on every node, and editable at
   runtime from any node through a REST API or the CLI.
 - **Secure by default.** Mutual TLS between nodes with a built-in certificate
-  authority, authenticated API, secrets encrypted at rest.
+  authority, authenticated API, secrets encrypted at rest. The API token is that
+  of an administrator, who can redirect a target and receive its password:
+  protect it as such.
 - **Simple.** A single static binary or a container image, little
   configuration, few dependencies.
 

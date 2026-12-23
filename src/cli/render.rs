@@ -2,9 +2,10 @@
 
 use std::fmt::Write;
 use std::io::{self, Write as _};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use astrawl::duration;
+use astrawl::time::now_millis;
 use serde_json::Value;
 
 /// Writes to the standard output. A reader which has all it wanted, such as
@@ -109,9 +110,7 @@ fn scalar(value: &Value) -> String {
 
 /// How the collections of a node go.
 pub(crate) fn status(status: &Value) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let now = now_millis();
     let mut rows = Vec::new();
     for (target, lists) in status["targets"].as_object().into_iter().flatten() {
         for (list, collection) in lists.as_object().into_iter().flatten() {

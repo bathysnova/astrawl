@@ -13,3 +13,7 @@ pub mod path;
 pub mod proto;
 pub mod reconcile;
 pub mod store;
+pub mod time;
+
+/// Any error of the crate, for callers which only report it.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;

@@ -1,9 +1,9 @@
 //! `astrawl start`: a node serving its API until it is told to stop.
 
-use std::error::Error;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use astrawl::BoxError;
 use astrawl::api::{self, Identity};
 use astrawl::defaults;
 use astrawl::node::Node;
@@ -35,7 +35,7 @@ pub(crate) struct Args {
     names: Vec<String>,
 }
 
-pub(crate) async fn run(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
+pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
     // Never implicitly: a node whose volume is gone must not come back empty.
     if !args.init && !Store::exists(&args.data_dir) {
         return Err(format!(

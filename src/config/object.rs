@@ -17,7 +17,7 @@ pub fn is_valid_name(name: &str) -> bool {
 }
 
 /// A kind of configuration object.
-pub trait Object: Clone + Serialize + DeserializeOwned + Send + Sync + 'static {
+pub trait Object: Clone + PartialEq + Serialize + DeserializeOwned + Send + Sync + 'static {
     /// Its collection in URLs, such as `subscription-lists`.
     const PATH: &'static str;
     /// Its name in messages.

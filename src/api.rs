@@ -13,7 +13,6 @@
 //! `If-Match`, or that there is no object yet with `If-None-Match: *`.
 
 mod client;
-mod precondition;
 mod security;
 
 use std::collections::BTreeMap;
@@ -40,7 +39,6 @@ use crate::defaults;
 use crate::duration::nanos;
 use crate::node::Node;
 use crate::store::StoreError;
-use precondition::{Precondition, etag};
 
 pub use client::{Answer, Client};
 pub use security::{CERTIFICATE_FILE, Identity, TOKEN_FILE};
@@ -147,23 +145,17 @@ async fn write<T: Object>(
 ) -> Result<StatusCode, ApiError> {
     let Json(mut object) =
         body.map_err(|rejection| ApiError(StatusCode::BAD_REQUEST, rejection.body_text()))?;
-    let precondition = Precondition::read(&headers)?;
     blocking(move || {
-        node.update(
-            |store| {
-                precondition.check(store.version::<T>(&name))?;
-                let old = T::all(store.config()).get(&name).cloned();
-                if let (Some(new), Some(mut old)) = (object.settings_mut(), old)
-                    && let Some(old) = old.settings_mut()
-                {
-                    new.restore_secrets(old);
-                }
-                Ok((name, object))
-            },
-            |config, (name, object)| {
-                T::all_mut(config).insert(name, object);
-            },
-        )
+        node.update(|store, config| {
+            check_version(&headers, store.version::<T>(&name))?;
+            let objects = T::all_mut(config);
+            let old = objects.get_mut(&name).and_then(Object::settings_mut);
+            if let (Some(new), Some(old)) = (object.settings_mut(), old) {
+                new.restore_secrets(old);
+            }
+            objects.insert(name, object);
+            Ok(())
+        })
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -174,23 +166,38 @@ async fn delete<T: Object>(
     Path(name): Path<Name>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    let precondition = Precondition::read(&headers)?;
     blocking(move || {
-        node.update(
-            |store| {
-                precondition.check(store.version::<T>(&name))?;
-                if !T::all(store.config()).contains_key(&name) {
-                    return Err(ApiError::not_found("no such object"));
-                }
-                Ok(name)
-            },
-            |config, name| {
-                T::all_mut(config).remove(&name);
-            },
-        )
+        node.update(|store, config| {
+            check_version(&headers, store.version::<T>(&name))?;
+            let removed = T::all_mut(config).remove(&name);
+            removed
+                .map(drop)
+                .ok_or_else(|| ApiError::not_found("no such object"))
+        })
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// How a version is written in `ETag`, `If-Match` and `If-None-Match`.
+fn etag(version: u64) -> String {
+    format!("\"{version}\"")
+}
+
+/// Refuses a write on an object which is not at the version its headers want.
+/// `*` stands for any existing object.
+fn check_version(headers: &HeaderMap, version: Option<u64>) -> Result<(), ApiError> {
+    let current = version.map(etag);
+    let matches = |name| {
+        let wanted = headers.get(name)?;
+        let current = current.as_deref();
+        Some(current.is_some_and(|current| wanted == "*" || wanted == current))
+    };
+    if matches(header::IF_MATCH) == Some(false) || matches(header::IF_NONE_MATCH) == Some(true) {
+        let message = "the object changed meanwhile: read it again";
+        return Err(ApiError(StatusCode::PRECONDITION_FAILED, message.into()));
+    }
+    Ok(())
 }
 
 /// Runs a change away from the threads serving requests, as it writes to disk.

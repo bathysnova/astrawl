@@ -36,7 +36,7 @@ const FILE_PLACE: &str = "file";
 const SHOWN_PROBLEMS: usize = 10;
 
 /// An object, or the fact that it was removed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Versioned<T> {
     /// Milliseconds since the Unix epoch of the last change, kept increasing
     /// even if the clock goes back.
@@ -47,10 +47,11 @@ struct Versioned<T> {
 
 type Objects<T> = BTreeMap<Name, Versioned<T>>;
 
-/// Versions by kind, as [`Object::PATH`], then name.
+/// Versions by kind, as [`Object::PATH`], then name. Removed objects keep one.
 type Versions = BTreeMap<(&'static str, Name), u64>;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// The layout of `config.json`.
+#[derive(Serialize, Deserialize)]
 struct Document {
     format: u32,
     templates: Objects<Settings>,
@@ -59,173 +60,77 @@ struct Document {
     outputs: Objects<Output>,
 }
 
-/// What the store does to each kind of object.
-trait EachKind {
-    fn visit<T: Object + PartialEq>(
-        &mut self,
-        saved: &mut Objects<T>,
-        live: &mut BTreeMap<Name, T>,
-    );
-}
-
 impl Document {
-    /// Runs `operation` on the saved and live objects of each kind.
-    ///
-    /// The only list of the kinds: every field is named, so that the compiler
-    /// points here when one is added.
-    fn each_kind(&mut self, config: &mut Config, operation: &mut impl EachKind) {
-        let Self {
-            format: _,
-            templates,
-            targets,
-            subscription_lists,
-            outputs,
-        } = self;
-        let Config {
-            templates: live_templates,
-            targets: live_targets,
-            subscription_lists: live_subscription_lists,
-            outputs: live_outputs,
-        } = config;
-        operation.visit(templates, live_templates);
-        operation.visit(targets, live_targets);
-        operation.visit(subscription_lists, live_subscription_lists);
-        operation.visit(outputs, live_outputs);
-    }
-
-    fn versions(&mut self) -> Versions {
-        let mut index = Index(Versions::new());
-        self.each_kind(&mut Config::default(), &mut index);
-        index.0
-    }
-
-    /// The objects which were not removed.
-    fn config(&mut self) -> Config {
-        let mut config = Config::default();
-        self.each_kind(&mut config, &mut Load);
-        config
-    }
-
-    fn newest_version(&mut self) -> u64 {
-        let mut newest = Newest(0);
-        self.each_kind(&mut Config::default(), &mut newest);
-        newest.0
-    }
-
-    /// Applies `change` to every secret, with the place it is kept at.
-    fn each_secret(
-        &mut self,
-        change: impl Fn(&str, &mut Secret) -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
-        let mut secrets = Secrets {
-            change,
-            result: Ok(()),
-        };
-        self.each_kind(&mut Config::default(), &mut secrets);
-        secrets.result
-    }
-}
-
-/// Copies the live objects out of the saved ones.
-struct Load;
-
-impl EachKind for Load {
-    fn visit<T: Object + PartialEq>(
-        &mut self,
-        saved: &mut Objects<T>,
-        live: &mut BTreeMap<Name, T>,
-    ) {
-        live.extend(
-            saved
-                .iter()
-                .filter_map(|(name, object)| Some((name.clone(), object.value.clone()?))),
-        );
-    }
-}
-
-/// Lists the versions of the objects which were not removed.
-struct Index(Versions);
-
-impl EachKind for Index {
-    fn visit<T: Object + PartialEq>(&mut self, saved: &mut Objects<T>, _: &mut BTreeMap<Name, T>) {
-        let live = saved.iter().filter(|(_, object)| object.value.is_some());
-        self.0
-            .extend(live.map(|(name, object)| ((T::PATH, name.clone()), object.version)));
-    }
-}
-
-/// Finds the highest version.
-struct Newest(u64);
-
-impl EachKind for Newest {
-    fn visit<T: Object + PartialEq>(&mut self, saved: &mut Objects<T>, _: &mut BTreeMap<Name, T>) {
-        let newest = saved.values().map(|o| o.version).max().unwrap_or(0);
-        self.0 = self.0.max(newest);
-    }
-}
-
-/// Changes the secrets of every kind which holds some.
-struct Secrets<F> {
-    change: F,
-    /// The first failure.
-    result: Result<(), StoreError>,
-}
-
-impl<F: Fn(&str, &mut Secret) -> Result<(), StoreError>> EachKind for Secrets<F> {
-    fn visit<T: Object + PartialEq>(&mut self, saved: &mut Objects<T>, _: &mut BTreeMap<Name, T>) {
-        for (name, object) in saved {
-            let settings = object.value.as_mut().and_then(Object::settings_mut);
-            for (field, secret) in settings.into_iter().flat_map(Settings::secrets_mut) {
-                if self.result.is_ok() {
-                    self.result = (self.change)(&format!("{}/{name}/{field}", T::PATH), secret);
-                }
-            }
+    fn new(config: &Config, versions: &Versions) -> Self {
+        fn saved<T: Object>(config: &Config, versions: &Versions) -> Objects<T> {
+            let of_kind = versions.iter().filter(|((kind, _), _)| *kind == T::PATH);
+            of_kind
+                .map(|((_, name), &version)| {
+                    let value = T::all(config).get(name).cloned();
+                    (name.clone(), Versioned { version, value })
+                })
+                .collect()
+        }
+        Self {
+            format: FORMAT,
+            templates: saved(config, versions),
+            targets: saved(config, versions),
+            subscription_lists: saved(config, versions),
+            outputs: saved(config, versions),
         }
     }
+
+    fn load(self) -> (Config, Versions) {
+        fn load<T: Object>(saved: Objects<T>, (config, versions): &mut (Config, Versions)) {
+            for (name, Versioned { version, value }) in saved {
+                versions.insert((T::PATH, name.clone()), version);
+                T::all_mut(config).extend(value.map(|value| (name, value)));
+            }
+        }
+        let mut loaded = Default::default();
+        load(self.templates, &mut loaded);
+        load(self.targets, &mut loaded);
+        load(self.subscription_lists, &mut loaded);
+        load(self.outputs, &mut loaded);
+        loaded
+    }
 }
 
-/// Gives `version` to what differs from the live objects.
-struct Update {
+/// Gives `version` to the objects which differ between two configurations.
+fn mark<T: Object>(
+    old: &Config,
+    new: &Config,
     version: u64,
-    changed: bool,
-    /// A new name which cannot be used.
-    invalid_name: Option<Name>,
-    /// A secret was given encrypted.
-    sealed: bool,
+    versions: &mut Versions,
+) -> Result<(), StoreError> {
+    let (old, new) = (T::all(old), T::all(new));
+    for name in old.keys().chain(new.keys()) {
+        if old.get(name) == new.get(name) {
+            continue;
+        }
+        if !old.contains_key(name) && !is_valid_name(name) {
+            return Err(StoreError::InvalidName(name.clone()));
+        }
+        versions.insert((T::PATH, name.clone()), version);
+    }
+    Ok(())
 }
 
-impl EachKind for Update {
-    fn visit<T: Object + PartialEq>(
-        &mut self,
-        saved: &mut Objects<T>,
-        wanted: &mut BTreeMap<Name, T>,
-    ) {
-        let version = self.version;
-        for (name, object) in saved.iter_mut() {
-            if object.value.is_some() && !wanted.contains_key(name) {
-                *object = Versioned {
-                    version,
-                    value: None,
-                };
-                self.changed = true;
-            }
-        }
-        for (name, value) in wanted {
-            self.sealed |= value
-                .settings_mut()
-                .is_some_and(|settings| settings.holds_sealed_secret());
-            let current = saved.get(name).and_then(|o| o.value.as_ref());
-            if current == Some(value) {
-                continue;
-            }
-            if current.is_none() && !is_valid_name(name) {
-                self.invalid_name.get_or_insert_with(|| name.clone());
-            }
-            let value = Some(value.clone());
-            saved.insert(name.clone(), Versioned { version, value });
-            self.changed = true;
+/// Applies `change` to every secret, with the place it is kept at.
+fn each_secret(
+    config: &mut Config,
+    change: impl Fn(&str, &mut Secret) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let templates = config.templates.iter_mut();
+    let templates = templates.map(|(name, settings)| (Settings::PATH, name, settings));
+    let targets = config.targets.iter_mut();
+    let targets = targets.map(|(name, target)| (Target::PATH, name, &mut target.settings));
+    for (kind, name, settings) in templates.chain(targets) {
+        for (field, secret) in settings.secrets_mut() {
+            change(&format!("{kind}/{name}/{field}"), secret)?;
         }
     }
+    Ok(())
 }
 
 /// Why the configuration could not be read or written.
@@ -288,13 +193,10 @@ impl Error for StoreError {}
 pub struct Store {
     directory: PathBuf,
     key: Key,
-    /// Secrets are in clear in memory.
-    document: Document,
-    /// Shared with readers, and replaced at each change.
+    /// Shared with readers, and replaced at each change. Secrets are in clear.
     config: Arc<Config>,
     /// What is wrong with `config`.
     problems: Vec<Problem>,
-    /// Version of each object of `config`.
     versions: Versions,
     /// Locked as long as it is open.
     _lock: File,
@@ -334,11 +236,8 @@ impl Store {
             None => return Err(StoreError::MissingKey(key_path)),
         };
         warn_if_exposed(&key_path);
-        let mut document = saved.unwrap_or_else(|| Document {
-            format: FORMAT,
-            ..Default::default()
-        });
-        document.each_secret(|place, secret| {
+        let (mut config, versions) = saved.map(Document::load).unwrap_or_default();
+        each_secret(&mut config, |place, secret| {
             let Some(sealed) = secret.sealed() else {
                 let reason = format!("{place} is in clear: this file is not edited by hand");
                 return Err(StoreError::Corrupted(config_path.clone(), reason));
@@ -346,15 +245,12 @@ impl Store {
             *secret = Secret::new(key.open(place, sealed)?);
             Ok(())
         })?;
-        let config = document.config();
-        let versions = document.versions();
 
         Ok(Self {
             directory: directory.to_owned(),
             key,
             problems: config.problems(),
             config: Arc::new(config),
-            document,
             versions,
             _lock: lock,
         })
@@ -370,7 +266,7 @@ impl Store {
         if Self::exists(&self.directory) {
             return Ok(());
         }
-        self.save(&self.document)
+        self.save(&self.config, &self.versions)
     }
 
     /// Reads a file of the data directory, if it exists.
@@ -406,6 +302,7 @@ impl Store {
 
     /// The version of an object, which every change of it increases.
     pub fn version<T: Object>(&self, name: &str) -> Option<u64> {
+        T::all(&self.config).get(name)?;
         self.versions.get(&(T::PATH, name.to_owned())).copied()
     }
 
@@ -415,54 +312,70 @@ impl Store {
     /// use. Problems already there, which concurrent changes on two nodes could
     /// cause, do not block other changes.
     pub fn update(&mut self, change: impl FnOnce(&mut Config)) -> Result<(), StoreError> {
-        let mut config = Config::clone(&self.config);
-        change(&mut config);
+        self.try_update(|_, config| {
+            change(config);
+            Ok(())
+        })
+    }
 
-        let mut document = self.document.clone();
-        let mut update = Update {
-            version: now_millis().max(document.newest_version().saturating_add(1)),
-            changed: false,
-            invalid_name: None,
-            sealed: false,
-        };
-        document.each_kind(&mut config, &mut update);
-        if let Some(name) = update.invalid_name {
-            return Err(StoreError::InvalidName(name));
-        }
-        if update.sealed {
-            return Err(StoreError::SealedSecret);
-        }
-        if !update.changed {
+    /// Same as [`Store::update`], for a change which can be refused after seeing
+    /// the store as it is.
+    pub fn try_update<E: From<StoreError>>(
+        &mut self,
+        change: impl FnOnce(&Self, &mut Config) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut config = Config::clone(&self.config);
+        change(self, &mut config)?;
+        Ok(self.replace(config)?)
+    }
+
+    fn replace(&mut self, config: Config) -> Result<(), StoreError> {
+        // Fails to compile when a kind is added, which must be marked below.
+        let Config {
+            templates: _,
+            targets: _,
+            subscription_lists: _,
+            outputs: _,
+        } = &config;
+        let newest = self.versions.values().max().copied().unwrap_or(0);
+        let version = now_millis().max(newest.saturating_add(1));
+        let mut versions = self.versions.clone();
+        mark::<Settings>(&self.config, &config, version, &mut versions)?;
+        mark::<Target>(&self.config, &config, version, &mut versions)?;
+        mark::<SubscriptionList>(&self.config, &config, version, &mut versions)?;
+        mark::<Output>(&self.config, &config, version, &mut versions)?;
+        if versions == self.versions {
             return Ok(());
         }
+        let targets = config.targets.values().map(|target| &target.settings);
+        let mut settings = config.templates.values().chain(targets);
+        if settings.any(Settings::holds_sealed_secret) {
+            return Err(StoreError::SealedSecret);
+        }
         let problems = config.problems();
-        let introduced: Vec<_> = problems
-            .iter()
-            .filter(|problem| !self.problems.contains(problem))
-            .cloned()
-            .collect();
+        let mut introduced = problems.clone();
+        introduced.retain(|problem| !self.problems.contains(problem));
         if !introduced.is_empty() {
             return Err(StoreError::Invalid(introduced));
         }
-        self.save(&document)?;
-        self.versions = document.versions();
-        self.document = document;
+        self.save(&config, &versions)?;
+        self.versions = versions;
         self.config = Arc::new(config);
         self.problems = problems;
         Ok(())
     }
 
     /// Replaces `config.json` atomically: a crash leaves the old or the new one.
-    fn save(&self, document: &Document) -> Result<(), StoreError> {
-        let mut sealed = document.clone();
-        sealed.each_secret(|place, secret| {
+    fn save(&self, config: &Config, versions: &Versions) -> Result<(), StoreError> {
+        let mut sealed = config.clone();
+        each_secret(&mut sealed, |place, secret| {
             if let Some(clear) = secret.expose() {
                 *secret = Secret::from_sealed(self.key.seal(place, clear)?);
             }
             Ok(())
         })?;
         let path = self.directory.join(CONFIG_FILE);
-        let bytes = serde_json::to_vec_pretty(&sealed)
+        let bytes = serde_json::to_vec_pretty(&Document::new(&sealed, versions))
             .map_err(|e| StoreError::Corrupted(path.clone(), e.to_string()))?;
         write_atomically(&path, &bytes).map_err(|e| StoreError::Io(path, e))
     }

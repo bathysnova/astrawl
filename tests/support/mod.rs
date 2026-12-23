@@ -28,6 +28,17 @@ use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status, Streaming};
 
+/// Waits for something which must happen soon, failing instead of hanging.
+#[track_caller]
+pub fn soon<F: Future>(expected: F) -> impl Future<Output = F::Output> {
+    let caller = std::panic::Location::caller();
+    async move {
+        tokio::time::timeout(Duration::from_secs(10), expected)
+            .await
+            .unwrap_or_else(|_| panic!("too slow: {caller}"))
+    }
+}
+
 /// The only account accepted by a secure target.
 pub const USERNAME: &str = "admin";
 pub const PASSWORD: &str = "test-password";
@@ -41,12 +52,7 @@ const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 /// sample number, starting at 0.
 pub struct FakeTarget {
     addr: SocketAddr,
-    cut: watch::Sender<()>,
-    muted: watch::Sender<bool>,
-    changes: watch::Sender<()>,
-    requests: Requests,
-    refused: Refused,
-    revoked: Arc<AtomicBool>,
+    service: Service,
     server: JoinHandle<()>,
     ca_certificate: Option<String>,
     /// Certificate and key signed by the authority of a secure target.
@@ -107,36 +113,21 @@ impl FakeTarget {
             .await
             .expect("bind fake target");
         let addr = listener.local_addr().expect("fake target address");
-        let (cut, _) = watch::channel(());
-        let (muted, _) = watch::channel(false);
-        let (changes, _) = watch::channel(());
-        let requests = Requests::default();
-        let refused = Refused::default();
-        let revoked = Arc::<AtomicBool>::default();
-        let service = GNmiServer::new(Service {
-            cut: cut.clone(),
-            muted: muted.clone(),
-            changes: changes.clone(),
-            requests: requests.clone(),
-            refused: refused.clone(),
-            revoked: revoked.clone(),
+        let service = Service {
             require_credentials,
-        });
+            ..Default::default()
+        };
+        let served = GNmiServer::new(service.clone());
         let server = tokio::spawn(async move {
             server
-                .add_service(service)
+                .add_service(served)
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await
                 .expect("serve fake target");
         });
         Self {
             addr,
-            cut,
-            muted,
-            changes,
-            requests,
-            refused,
-            revoked,
+            service,
             server,
             ca_certificate,
             client_identity,
@@ -160,33 +151,33 @@ impl FakeTarget {
 
     /// The subscription lists received so far.
     pub fn requests(&self) -> Vec<SubscriptionList> {
-        self.requests.lock().unwrap().clone()
+        self.service.requests.lock().unwrap().clone()
     }
 
     /// How many calls were refused for their credentials.
     pub fn refused_logins(&self) -> usize {
-        self.refused.load(Ordering::SeqCst)
+        self.service.refused.load(Ordering::SeqCst)
     }
 
     /// Refuses [`PASSWORD`] from now on, as after changing it on the device.
     pub fn revoke_password(&self) {
-        self.revoked.store(true, Ordering::SeqCst);
+        self.service.revoked.store(true, Ordering::SeqCst);
     }
 
     /// Makes every `ON_CHANGE` subscription send its next sample.
     pub fn change(&self) {
-        self.changes.send_replace(());
+        self.service.changes.send_replace(());
     }
 
     /// Stops sending samples, while keeping connections and streams open.
     pub fn set_muted(&self, muted: bool) {
-        self.muted.send_replace(muted);
+        self.service.muted.send_replace(muted);
     }
 
     /// Ends every open subscription with an `UNAVAILABLE` status. The target
     /// keeps accepting new ones.
     pub fn disconnect(&self) {
-        self.cut.send_replace(());
+        self.service.cut.send_replace(());
     }
 }
 
@@ -197,18 +188,17 @@ impl Drop for FakeTarget {
     }
 }
 
+/// The state of a target, shared with the calls being served.
+#[derive(Clone, Default)]
 struct Service {
     cut: watch::Sender<()>,
     muted: watch::Sender<bool>,
     changes: watch::Sender<()>,
-    requests: Requests,
-    refused: Refused,
+    requests: Arc<Mutex<Vec<SubscriptionList>>>,
+    refused: Arc<AtomicUsize>,
     revoked: Arc<AtomicBool>,
     require_credentials: bool,
 }
-
-type Requests = Arc<Mutex<Vec<SubscriptionList>>>;
-type Refused = Arc<AtomicUsize>;
 
 type Responses = mpsc::Sender<Result<SubscribeResponse, Status>>;
 

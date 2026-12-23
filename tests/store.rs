@@ -8,18 +8,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use astrawl::config::{
-    Account, Config, Mode, Name, Output, Secret, Settings, SubscriptionList, SubscriptionMode,
-    Target,
+    Account, Config, Mode, Output, Secret, Settings, SubscriptionList, SubscriptionMode, Target,
 };
 use astrawl::connect::{ClientIdentity, Transport, Verification};
 use astrawl::proto::gnmi::Encoding;
 use astrawl::store::{Store, StoreError};
 use serde_json::Value;
+use support::client::names;
 use support::directory::Directory;
-
-fn names(names: &[&str]) -> BTreeSet<Name> {
-    names.iter().map(|&n| n.to_owned()).collect()
-}
 
 /// A target using every kind of object, setting and secret.
 fn fill(config: &mut Config) {
@@ -167,7 +163,7 @@ fn names_are_restricted() {
     let directory = Directory::new();
     let mut store = directory.open();
 
-    for name in ["", "a b", "a/b"] {
+    for name in ["", "a b", "a/b", ".."] {
         let result = store.update(|config| {
             config.outputs.insert(name.to_owned(), Output::Stdout);
         });
@@ -202,11 +198,11 @@ fn a_lost_or_foreign_key_is_not_replaced() {
     let key = directory.0.join("key");
 
     fs::copy(other.0.join("key"), &key).unwrap();
-    let result = Store::open(&directory.0, None);
+    let result = directory.try_open();
     assert!(matches!(result, Err(StoreError::WrongKey)));
 
     fs::remove_file(&key).unwrap();
-    let result = Store::open(&directory.0, None);
+    let result = directory.try_open();
     assert!(matches!(result, Err(StoreError::MissingKey(_))));
     assert!(!key.exists());
 }
@@ -232,7 +228,7 @@ fn a_directory_has_a_single_user() {
     let directory = Directory::new();
     let _store = directory.open();
 
-    let result = Store::open(&directory.0, None);
+    let result = directory.try_open();
 
     assert!(matches!(result, Err(StoreError::Locked(_))));
 }
@@ -241,10 +237,9 @@ fn a_directory_has_a_single_user() {
 fn another_format_is_refused() {
     let directory = Directory::new();
     filled(&directory);
-    let saved = directory.saved().replace("\"format\": 2", "\"format\": 3");
-    fs::write(directory.0.join("config.json"), saved).unwrap();
+    directory.edit(|saved| saved["format"] = 3.into());
 
-    let result = Store::open(&directory.0, None);
+    let result = directory.try_open();
 
     assert!(matches!(result, Err(StoreError::UnsupportedFormat(3))));
 }
@@ -291,12 +286,12 @@ fn an_empty_change_writes_nothing() {
 fn a_secret_moved_elsewhere_does_not_open() {
     let directory = Directory::new();
     filled(&directory);
-    let mut saved: Value = serde_json::from_str(&directory.saved()).unwrap();
-    let account = saved["templates"]["lab"]["value"]["credentials"].clone();
-    saved["targets"]["leaf"]["value"]["credentials"] = account;
-    fs::write(directory.0.join("config.json"), saved.to_string()).unwrap();
+    directory.edit(|saved| {
+        let account = saved["templates"]["lab"]["value"]["credentials"].clone();
+        saved["targets"]["leaf"]["value"]["credentials"] = account;
+    });
 
-    let result = Store::open(&directory.0, None);
+    let result = directory.try_open();
 
     assert!(matches!(result, Err(StoreError::WrongKey)));
 }
@@ -337,10 +332,6 @@ fn settings_which_cannot_work_are_refused() {
         config.subscription_lists.insert("unused".to_owned(), list);
     });
     assert!(matches!(result, Err(StoreError::Invalid(_))));
-    let result = store.update(|config| {
-        config.outputs.insert("..".to_owned(), Output::Stdout);
-    });
-    assert!(matches!(result, Err(StoreError::InvalidName(_))));
 }
 
 #[test]
@@ -348,12 +339,12 @@ fn a_broken_target_can_be_repaired_but_not_broken_further() {
     let directory = Directory::new();
     filled(&directory);
     // As concurrent changes on two nodes could leave it: two things wrong.
-    let mut saved: Value = serde_json::from_str(&directory.saved()).unwrap();
-    let target = &mut saved["targets"]["leaf"]["value"];
-    target["address"] = "leaf.example:1".into();
-    target["port"] = 0.into();
-    target["templates"] = serde_json::json!([]);
-    fs::write(directory.0.join("config.json"), saved.to_string()).unwrap();
+    directory.edit(|saved| {
+        let target = &mut saved["targets"]["leaf"]["value"];
+        target["address"] = "leaf.example:1".into();
+        target["port"] = 0.into();
+        target["templates"] = serde_json::json!([]);
+    });
     let mut store = directory.open();
 
     let result = store.update(|config| {
@@ -371,11 +362,11 @@ fn a_broken_target_can_be_repaired_but_not_broken_further() {
 fn a_secret_written_by_hand_is_refused() {
     let directory = Directory::new();
     filled(&directory);
-    let mut saved: Value = serde_json::from_str(&directory.saved()).unwrap();
-    saved["templates"]["lab"]["value"]["credentials"]["password"] = "typed".into();
-    fs::write(directory.0.join("config.json"), saved.to_string()).unwrap();
+    directory.edit(|saved| {
+        saved["templates"]["lab"]["value"]["credentials"]["password"] = "typed".into();
+    });
 
-    let result = Store::open(&directory.0, None);
+    let result = directory.try_open();
 
     assert!(matches!(result, Err(StoreError::Corrupted(..))));
 }
@@ -403,10 +394,11 @@ fn everything_wrong_is_found_so_that_repairs_go_one_at_a_time() {
     let directory = Directory::new();
     drop(filled(&directory));
     // As concurrent deletions on two nodes could leave it.
-    let mut saved: Value = serde_json::from_str(&directory.saved()).unwrap();
-    saved["subscription_lists"]["system"]["value"]["paths"] = serde_json::json!(["/a[", "/b["]);
-    saved["subscription_lists"]["system"]["value"]["outputs"] = serde_json::json!(["gone", "lost"]);
-    std::fs::write(directory.0.join("config.json"), saved.to_string()).unwrap();
+    directory.edit(|saved| {
+        saved["subscription_lists"]["system"]["value"]["paths"] = serde_json::json!(["/a[", "/b["]);
+        saved["subscription_lists"]["system"]["value"]["outputs"] =
+            serde_json::json!(["gone", "lost"]);
+    });
     let mut store = directory.open();
 
     store

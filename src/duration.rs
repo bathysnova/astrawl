@@ -19,8 +19,7 @@ const UNITS: [(&str, u64); 6] = [
 /// or `1m30s`. The units are `h`, `m`, `s`, `ms`, `us` and `ns`.
 ///
 /// Each unit appears once at most, the longest first. A number without a unit is
-/// rejected, as is anything above what 64-bit
-/// nanoseconds hold, about 584 years.
+/// rejected, as is anything above what 64-bit nanoseconds hold, about 584 years.
 pub fn parse(text: &str) -> Result<Duration, ParseError> {
     total_nanos(text)
         .map(Duration::from_nanos)

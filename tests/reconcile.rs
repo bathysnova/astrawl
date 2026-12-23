@@ -7,18 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use astrawl::collect::{Event, OnEvent, TargetNotification, Timing};
-use astrawl::config::{
-    Config, Mode, Name, Output, Settings, SubscriptionList, SubscriptionMode, Target,
-};
+use astrawl::config::{Config, Mode, Name, Output, Settings, SubscriptionList, Target};
 use astrawl::connect::Transport;
 use astrawl::reconcile::{Changes, Collector};
-use support::FakeTarget;
-use support::client::{FAST_SAMPLE, path};
+use support::client::{FAST_SAMPLE, ON_CHANGE, names, path, receive};
+use support::{FakeTarget, soon};
 use tokio::sync::mpsc;
-
-fn names(names: &[&str]) -> BTreeSet<Name> {
-    names.iter().map(|&n| n.to_owned()).collect()
-}
 
 fn list(text: &str) -> SubscriptionList {
     SubscriptionList {
@@ -99,26 +93,21 @@ impl Running {
     }
 
     async fn next(&mut self) -> TargetNotification {
-        tokio::time::timeout(Duration::from_secs(5), self.notifications.recv())
-            .await
-            .expect("nothing received in time")
-            .expect("the collector is gone")
+        receive(&mut self.notifications).await
     }
 
     /// Waits until the list sends something with these outputs.
     async fn expect_data(&mut self, list: &str, outputs: &[&str]) {
         let outputs = names(outputs);
-        let found = async {
+        soon(async {
             loop {
                 let item = self.next().await;
                 if item.subscription_list == list && *item.outputs == outputs {
                     return;
                 }
             }
-        };
-        tokio::time::timeout(Duration::from_secs(5), found)
-            .await
-            .expect("no such data in time");
+        })
+        .await;
     }
 
     /// Fails if the list still sends something.
@@ -134,14 +123,12 @@ impl Running {
 
     /// Number of `Subscribe` calls the target received, once at least `count`.
     async fn calls(&self, count: usize) -> usize {
-        let reached = async {
+        soon(async {
             while self.fake.requests().len() < count {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        };
-        tokio::time::timeout(Duration::from_secs(5), reached)
-            .await
-            .expect("calls missing");
+        })
+        .await;
         // Leaves unexpected ones the time to arrive.
         tokio::time::sleep(Duration::from_millis(100)).await;
         self.fake.requests().len()
@@ -261,13 +248,8 @@ async fn a_new_retry_max_interrupts_nothing() {
 #[tokio::test]
 async fn removing_the_most_frequent_list_reconnects_to_ping_less() {
     let mut running = start(|config| {
-        config
-            .subscription_lists
-            .get_mut("interfaces")
-            .unwrap()
-            .mode = Mode::Stream(SubscriptionMode::OnChange {
-            heartbeat_interval: None,
-        });
+        let interfaces = config.subscription_lists.get_mut("interfaces");
+        interfaces.unwrap().mode = ON_CHANGE;
         settings(config)
             .subscription_lists
             .insert("interfaces".to_owned());
@@ -328,17 +310,7 @@ async fn dropping_the_collector_stops_everything() {
     drop(running.collector);
 
     // The channel closes once every collection is gone.
-    let ended = async { while running.notifications.recv().await.is_some() {} };
-    tokio::time::timeout(Duration::from_secs(5), ended)
-        .await
-        .expect("something is still collecting");
-}
-
-async fn next_delay(retries: &mut mpsc::UnboundedReceiver<Duration>) -> Duration {
-    tokio::time::timeout(Duration::from_secs(5), retries.recv())
-        .await
-        .expect("still waiting")
-        .expect("open")
+    while soon(running.notifications.recv()).await.is_some() {}
 }
 
 #[tokio::test]
@@ -359,11 +331,11 @@ async fn a_lower_retry_max_applies_to_the_wait_in_progress() {
     let mut collector = Collector::new(Timing::default(), sender, on_event);
     collector.apply(&config);
     // Refused paths wait the longest delay at once.
-    let first = next_delay(&mut retries).await;
+    let first = soon(retries.recv()).await.unwrap();
     assert!(first > Duration::from_secs(60), "{first:?}");
 
     settings(&mut config).retry_max = Some(Duration::from_secs(1));
     collector.apply(&config);
 
-    next_delay(&mut retries).await;
+    soon(retries.recv()).await.unwrap();
 }

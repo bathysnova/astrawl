@@ -7,9 +7,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
-use support::directory::Directory;
 use support::node::TestNode;
-use support::{FakeTarget, PASSWORD, USERNAME};
+use support::{FakeTarget, PASSWORD, USERNAME, soon};
 
 /// The binary, set up to reach one node.
 #[derive(Clone)]
@@ -25,9 +24,9 @@ struct Ran {
 }
 
 impl Cli {
-    fn new(node: &TestNode, directory: &Directory) -> Self {
+    fn new(node: &TestNode) -> Self {
         Self {
-            data_dir: directory.0.clone(),
+            data_dir: node.directory.0.clone(),
             server: node.address(),
         }
     }
@@ -81,8 +80,12 @@ impl Cli {
     }
 }
 
-/// Outputs, a list, a template with the credentials and target `leaf`.
-async fn configure(cli: &Cli, fake: &FakeTarget) {
+/// A node with an output, a list, a template with the credentials and target
+/// `leaf`, all to be kept while the commands run.
+async fn configured() -> ((FakeTarget, TestNode), Cli) {
+    let fake = FakeTarget::start_secure().await;
+    let node = TestNode::start().await;
+    let cli = Cli::new(&node);
     let address = fake.address();
     let (host, port) = address.rsplit_once(':').expect("port");
     cli.ok("output add out").await;
@@ -97,27 +100,22 @@ async fn configure(cli: &Cli, fake: &FakeTarget) {
         "target add leaf {host} --port {port} --template lab --subscription-list system"
     ))
     .await;
+    ((fake, node), cli)
 }
 
 #[tokio::test]
 async fn a_target_is_added_and_collected() {
-    let fake = FakeTarget::start_secure().await;
-    let directory = Directory::new();
-    let node = TestNode::start(&directory.0).await;
-    let cli = Cli::new(&node, &directory);
-    configure(&cli, &fake).await;
+    let (_running, cli) = configured().await;
 
-    let collected = async {
+    let status = soon(async {
         loop {
             let status = cli.ok("status").await;
             if status.lines().any(|line| line.ends_with("ok")) {
                 return status;
             }
         }
-    };
-    let status = tokio::time::timeout(std::time::Duration::from_secs(10), collected)
-        .await
-        .expect("nothing collected");
+    })
+    .await;
     assert!(status.contains("leaf"), "{status}");
 
     let list = cli.ok("target list").await;
@@ -128,11 +126,7 @@ async fn a_target_is_added_and_collected() {
 
 #[tokio::test]
 async fn a_change_keeps_what_it_does_not_name() {
-    let fake = FakeTarget::start_secure().await;
-    let directory = Directory::new();
-    let node = TestNode::start(&directory.0).await;
-    let cli = Cli::new(&node, &directory);
-    configure(&cli, &fake).await;
+    let (_running, cli) = configured().await;
 
     cli.ok("template set lab --retry-max 1m30s").await;
 
@@ -159,11 +153,7 @@ async fn a_change_keeps_what_it_does_not_name() {
 
 #[tokio::test]
 async fn mistakes_are_explained() {
-    let fake = FakeTarget::start_secure().await;
-    let directory = Directory::new();
-    let node = TestNode::start(&directory.0).await;
-    let cli = Cli::new(&node, &directory);
-    configure(&cli, &fake).await;
+    let (_running, cli) = configured().await;
 
     for (arguments, expected) in [
         ("target add leaf other", "already exists"),
@@ -189,10 +179,9 @@ async fn mistakes_are_explained() {
 
 #[tokio::test]
 async fn a_node_which_is_not_there_is_reported() {
-    let directory = Directory::new();
-    let node = TestNode::start(&directory.0).await;
-    let cli = Cli::new(&node, &directory);
-    node.stop().await;
+    let node = TestNode::start().await;
+    let cli = Cli::new(&node);
+    let _directory = node.stop().await;
 
     let error = cli.fails("status").await;
 
@@ -201,21 +190,12 @@ async fn a_node_which_is_not_there_is_reported() {
 
 #[tokio::test]
 async fn a_tls_flag_keeps_the_other_tls_settings() {
-    let fake = FakeTarget::start_secure().await;
-    let directory = Directory::new();
-    let node = TestNode::start(&directory.0).await;
-    let cli = Cli::new(&node, &directory);
-    configure(&cli, &fake).await;
+    let (_running, cli) = configured().await;
 
     cli.ok("template set lab --tls-server-name localhost").await;
 
     let template = cli.json("template show lab").await;
-    assert_eq!(
-        template["transport"]["tls"]["server_name"],
-        json!("localhost")
-    );
-    assert_eq!(
-        template["transport"]["tls"]["verification"],
-        json!("disabled")
-    );
+    let tls = &template["transport"]["tls"];
+    assert_eq!(tls["server_name"], json!("localhost"));
+    assert_eq!(tls["verification"], json!("disabled"));
 }

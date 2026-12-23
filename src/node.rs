@@ -116,16 +116,13 @@ impl Node {
 
     /// Saves a change, then collects accordingly. See [`Store::update`].
     ///
-    /// `prepare` sees the store as the change will find it, and can refuse it.
-    /// What it returns is given to `change`.
-    pub fn update<T, E: From<StoreError>>(
+    /// `change` also sees the store as it is, and can refuse.
+    pub fn update<E: From<StoreError>>(
         &self,
-        prepare: impl FnOnce(&Store) -> Result<T, E>,
-        change: impl FnOnce(&mut Config, T),
+        change: impl FnOnce(&Store, &mut Config) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut state = lock(&self.state);
-        let prepared = prepare(&state.store)?;
-        state.store.update(|config| change(config, prepared))?;
+        state.store.try_update(change)?;
         self.reconcile(&mut state);
         Ok(())
     }

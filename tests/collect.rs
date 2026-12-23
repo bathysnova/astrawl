@@ -5,35 +5,17 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use astrawl::collect::{CollectError, TargetNotification, Timing, attempt_target};
-use astrawl::config::{Account, Mode, ResolvedTarget, Secret, SubscriptionMode};
-use astrawl::connect::{ClientIdentity, Transport, Verification};
+use astrawl::collect::{CollectError, TargetNotification, Timing, collect_target};
+use astrawl::config::{Mode, ResolvedTarget, Secret, SubscriptionMode};
+use astrawl::connect::{ClientIdentity, Verification};
 use astrawl::output;
-use astrawl::proto::gnmi::{
-    SubscriptionMode as ProtoSubscriptionMode, subscription_list, typed_value,
+use astrawl::proto::gnmi::{SubscriptionMode as ProtoSubscriptionMode, subscription_list};
+use support::client::{
+    FAST_SAMPLE, ON_CHANGE, attempt, authority, number, path, receive, secure_target,
+    subscription_list, target, tls,
 };
-use support::client::{FAST_SAMPLE, attempt, path, subscription_list, target};
-use support::{FakeTarget, PASSWORD, USERNAME};
+use support::{FakeTarget, PASSWORD, soon};
 use tokio::sync::mpsc;
-
-/// The sample number carried by the fake target.
-fn number(item: &TargetNotification) -> u64 {
-    match item.notification.update[0]
-        .val
-        .as_ref()
-        .and_then(|v| v.value.as_ref())
-    {
-        Some(typed_value::Value::UintVal(n)) => *n,
-        other => panic!("unexpected value {other:?}"),
-    }
-}
-
-async fn receive(receiver: &mut mpsc::Receiver<TargetNotification>) -> TargetNotification {
-    tokio::time::timeout(Duration::from_secs(5), receiver.recv())
-        .await
-        .expect("no item in time")
-        .expect("the collection stopped")
-}
 
 type Collection = tokio::task::JoinHandle<Result<(), String>>;
 
@@ -41,7 +23,7 @@ type Collection = tokio::task::JoinHandle<Result<(), String>>;
 fn start(target: ResolvedTarget) -> (mpsc::Receiver<TargetNotification>, Collection) {
     let (sender, receiver) = mpsc::channel(16);
     let collection = tokio::spawn(async move {
-        attempt_target(Arc::new(target), Timing::default(), sender)
+        collect_target(Arc::new(target), Timing::default(), sender, None)
             .await
             .map_err(|e| e.to_string())
     });
@@ -80,10 +62,7 @@ async fn a_cut_stream_is_an_error() {
     fake.disconnect();
 
     // The collection ends, closing the channel.
-    let ended = async { while notifications.recv().await.is_some() {} };
-    tokio::time::timeout(Duration::from_secs(5), ended)
-        .await
-        .expect("the collection did not end");
+    while soon(notifications.recv()).await.is_some() {}
     let error = collection.await.unwrap().unwrap_err();
     assert!(error.contains("disconnected by the fake target"), "{error}");
 }
@@ -104,14 +83,12 @@ async fn the_request_reflects_the_subscription() {
     target.subscription_lists[0].updates_only = true;
     let _samples = start(target);
 
-    let received = async {
+    soon(async {
         while fake.requests().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    };
-    tokio::time::timeout(Duration::from_secs(5), received)
-        .await
-        .expect("no request in time");
+    })
+    .await;
 
     let list = fake.requests().remove(0);
     assert_eq!(list.mode(), subscription_list::Mode::Stream);
@@ -127,10 +104,7 @@ async fn the_request_reflects_the_subscription() {
 #[tokio::test]
 async fn on_change_sends_when_something_changes() {
     let fake = FakeTarget::start().await;
-    let mode = Mode::Stream(SubscriptionMode::OnChange {
-        heartbeat_interval: None,
-    });
-    let (mut notifications, _collection) = start(target(fake.address(), mode));
+    let (mut notifications, _collection) = start(target(fake.address(), ON_CHANGE));
     assert_eq!(number(&receive(&mut notifications).await), 0);
 
     let early = tokio::time::timeout(Duration::from_millis(300), notifications.recv()).await;
@@ -170,35 +144,11 @@ async fn every_subscription_is_collected() {
     assert!(notifications.iter().all(|s| s.outputs.contains("stdout")));
 }
 
-fn tls(verification: Verification, identity: Option<ClientIdentity>) -> Transport {
-    Transport::Tls {
-        verification,
-        server_name: None,
-        identity,
-    }
-}
-
-fn authority(fake: &FakeTarget) -> Verification {
-    Verification::Authority(fake.ca_certificate().expect("a secure target"))
-}
-
-/// A one-shot collection of a secure target, trusting its authority.
-fn secure_target(fake: &FakeTarget, password: &str) -> ResolvedTarget {
-    ResolvedTarget {
-        transport: tls(authority(fake), None),
-        credentials: Some(Account {
-            username: USERNAME.to_owned(),
-            password: Secret::new(password),
-        }),
-        ..target(fake.address(), Mode::Once)
-    }
-}
-
 #[tokio::test]
 async fn collects_over_tls_with_credentials() {
     let fake = FakeTarget::start_secure().await;
 
-    let (notifications, result) = attempt(secure_target(&fake, PASSWORD)).await;
+    let (notifications, result) = attempt(secure_target(&fake, PASSWORD, Mode::Once)).await;
 
     result.unwrap();
     assert!(!notifications.is_empty());
@@ -208,7 +158,7 @@ async fn collects_over_tls_with_credentials() {
 async fn a_wrong_password_is_rejected() {
     let fake = FakeTarget::start_secure().await;
 
-    let (_, result) = attempt(secure_target(&fake, "wrong")).await;
+    let (_, result) = attempt(secure_target(&fake, "wrong", Mode::Once)).await;
 
     let error = result.unwrap_err();
     let Some(CollectError::Target(status)) = error.downcast_ref::<CollectError>() else {
@@ -220,7 +170,7 @@ async fn a_wrong_password_is_rejected() {
 #[tokio::test]
 async fn an_unknown_authority_is_rejected() {
     let fake = FakeTarget::start_secure().await;
-    let mut target = secure_target(&fake, PASSWORD);
+    let mut target = secure_target(&fake, PASSWORD, Mode::Once);
     // Only the system authorities, which did not sign the target certificate.
     target.transport = tls(Verification::SystemRoots, None);
 
@@ -233,7 +183,7 @@ async fn an_unknown_authority_is_rejected() {
 #[tokio::test]
 async fn skipping_verification_accepts_an_unknown_authority() {
     let fake = FakeTarget::start_secure().await;
-    let mut target = secure_target(&fake, PASSWORD);
+    let mut target = secure_target(&fake, PASSWORD, Mode::Once);
     target.transport = tls(Verification::Disabled, None);
 
     let (notifications, result) = attempt(target).await;
@@ -251,9 +201,8 @@ async fn mutual_tls_requires_the_client_certificate() {
         key: Secret::new(key),
     };
 
-    // With and without server verification, which use different TLS stacks.
     for verification in [authority(&fake), Verification::Disabled] {
-        let mut target = secure_target(&fake, PASSWORD);
+        let mut target = secure_target(&fake, PASSWORD, Mode::Once);
 
         target.transport = tls(verification.clone(), None);
         assert!(attempt(target.clone()).await.1.is_err());
@@ -261,14 +210,4 @@ async fn mutual_tls_requires_the_client_certificate() {
         target.transport = tls(verification, Some(identity.clone()));
         attempt(target).await.1.unwrap();
     }
-}
-
-#[test]
-fn the_password_is_not_printed() {
-    let account = Account {
-        username: USERNAME.to_owned(),
-        password: Secret::new(PASSWORD),
-    };
-
-    assert!(!format!("{account:?}").contains(PASSWORD));
 }

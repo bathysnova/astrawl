@@ -6,7 +6,7 @@ use std::io;
 use std::sync::Arc;
 
 use astrawl::BoxError;
-use astrawl::collect::{Event, OnEvent, Timing, attempt_target, collect_target, describe};
+use astrawl::collect::{Event, OnEvent, Timing, collect_target, describe};
 use astrawl::config::{Account, Config, Output, Secret, Settings, SubscriptionList, Target};
 use astrawl::output;
 use astrawl::proto::gnmi::Encoding;
@@ -60,25 +60,22 @@ pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
     let (host, port) = split_address(&args.address)?;
     let once = args.mode.once();
     let mode = args.mode.mode()?;
-    let transport = args.tls.transport()?;
-    let password = args
-        .username
-        .as_ref()
-        .map(|_| {
-            std::env::var(PASSWORD_VARIABLE)
+    let transport = serde_json::from_value(args.tls.merge(None)?)?;
+    let credentials = match args.username {
+        Some(username) => {
+            let password = std::env::var(PASSWORD_VARIABLE)
                 .map(Secret::new)
-                .map_err(|e| format!("{PASSWORD_VARIABLE}: {e}"))
-        })
-        .transpose()?;
+                .map_err(|e| format!("{PASSWORD_VARIABLE}: {e}"))?;
+            Some(Account { username, password })
+        }
+        None => None,
+    };
     // Resolved like a saved target, to be checked and built the same way.
     let name = args.address.clone();
     let settings = Settings {
         port: Some(port),
         transport: Some(transport),
-        credentials: args
-            .username
-            .zip(password)
-            .map(|(username, password)| Account { username, password }),
+        credentials,
         encoding: args.encoding.map(Encoding::from),
         subscription_lists: BTreeSet::from(["cli".to_owned()]),
         outputs: BTreeSet::from(["stdout".to_owned()]),
@@ -106,21 +103,14 @@ pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
     let target = Arc::new(config.resolve(&name)?);
 
     let (samples, mut received) = mpsc::channel(64);
-    let collection = tokio::spawn(async move {
-        // A one-shot command reports failures instead of retrying.
-        if once {
-            return attempt_target(target, Timing::default(), samples).await;
+    let on_event: OnEvent = Arc::new(|_, list, event| {
+        if let Event::Retrying { error, delay } = event {
+            eprintln!("{list}: {}; retrying in {delay:.1?}", describe(error));
         }
-        let on_event: OnEvent = Arc::new(|_, subscription_list, event| {
-            if let Event::Retrying { error, delay } = event {
-                eprintln!(
-                    "{subscription_list}: {}; retrying in {delay:.1?}",
-                    describe(error)
-                );
-            }
-        });
-        collect_target(target, Timing::default(), samples, on_event).await
     });
+    // A one-shot command reports failures instead of retrying.
+    let on_event = (!once).then_some(on_event);
+    let collection = tokio::spawn(collect_target(target, Timing::default(), samples, on_event));
     let mut out = io::BufWriter::new(io::stdout().lock());
     // Ends when the collection drops its side of the channel.
     while let Some(sample) = received.recv().await {

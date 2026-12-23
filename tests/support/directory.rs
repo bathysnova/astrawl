@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use astrawl::store::Store;
+use astrawl::store::{Store, StoreError};
 use serde_json::Value;
 
 /// A data directory removed when dropped.
@@ -20,12 +20,23 @@ impl Directory {
         Self(path)
     }
 
+    pub fn try_open(&self) -> Result<Store, StoreError> {
+        Store::open(&self.0, None)
+    }
+
     pub fn open(&self) -> Store {
-        Store::open(&self.0, None).expect("open the store")
+        self.try_open().expect("open the store")
     }
 
     pub fn saved(&self) -> String {
         fs::read_to_string(self.0.join("config.json")).expect("saved configuration")
+    }
+
+    /// Changes the saved file by hand, as concurrent changes could leave it.
+    pub fn edit(&self, change: impl FnOnce(&mut Value)) {
+        let mut saved = serde_json::from_str(&self.saved()).expect("JSON");
+        change(&mut saved);
+        fs::write(self.0.join("config.json"), saved.to_string()).expect("write");
     }
 
     pub fn object(&self, kind: &str, name: &str) -> Value {

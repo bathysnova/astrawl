@@ -1,6 +1,5 @@
 //! How to reach a target and authenticate to it.
 
-use crate::BoxError;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -22,6 +21,7 @@ use tonic::Status;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
+use crate::BoxError;
 use crate::config::{Account, Secret};
 use crate::defaults;
 

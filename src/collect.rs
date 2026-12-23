@@ -3,7 +3,6 @@
 //! Each subscription list is its own gRPC call, retried on its own, so that a path
 //! the target refuses does not stop the others. The calls share a connection.
 
-use crate::BoxError;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
@@ -17,6 +16,7 @@ use tokio_stream::StreamExt;
 use tonic::Code;
 use tonic::transport::Channel;
 
+use crate::BoxError;
 use crate::backoff::Backoff;
 use crate::config::{
     Account, Mode, Name, ResolvedSubscriptionList, ResolvedTarget, SubscriptionMode,
@@ -195,29 +195,13 @@ pub type OnEvent = Arc<dyn Fn(&str, &str, Event<'_>) + Send + Sync>;
 /// credentials are tried again by one list at a time, after
 /// [`Timing::auth_retry`], to avoid locking the account on the device.
 ///
+/// Without `on_event`, makes a single attempt: the first failure of any
+/// subscription list is returned.
+///
 /// Returns once every `Once` subscription list got the current state, which never
 /// happens with streaming ones. Dropping the future stops the collection.
 /// Fails on a configuration which cannot work, or if `notifications` is closed.
 pub async fn collect_target(
-    target: Arc<ResolvedTarget>,
-    timing: Timing,
-    notifications: mpsc::Sender<TargetNotification>,
-    on_event: OnEvent,
-) -> Result<(), BoxError> {
-    run(target, timing, notifications, Some(on_event)).await
-}
-
-/// Same as [`collect_target`], with a single attempt: the first failure of any
-/// subscription list is returned.
-pub async fn attempt_target(
-    target: Arc<ResolvedTarget>,
-    timing: Timing,
-    notifications: mpsc::Sender<TargetNotification>,
-) -> Result<(), BoxError> {
-    run(target, timing, notifications, None).await
-}
-
-async fn run(
     target: Arc<ResolvedTarget>,
     timing: Timing,
     notifications: mpsc::Sender<TargetNotification>,

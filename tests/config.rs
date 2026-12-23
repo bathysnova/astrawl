@@ -1,19 +1,17 @@
 //! The inheritance and reference rules of the configuration.
 
-use std::collections::BTreeSet;
+mod support;
+
 use std::time::Duration;
 
 use astrawl::config::{
-    Account, Config, Mode, Name, Output, ResolveError, Secret, Settings, SubscriptionList,
+    Account, Config, Mode, Output, ResolveError, Secret, Settings, SubscriptionList,
     SubscriptionMode, Target,
 };
 use astrawl::connect::Transport;
 use astrawl::path;
 use astrawl::proto::gnmi::Encoding;
-
-fn names(list: &[&str]) -> BTreeSet<Name> {
-    list.iter().map(|&s| s.to_owned()).collect()
-}
+use support::client::names;
 
 fn subscription_list(outputs: &[&str]) -> SubscriptionList {
     SubscriptionList {
@@ -170,26 +168,25 @@ fn references_must_exist() {
         name: name.to_owned(),
     };
 
-    let mut broken = config();
-    broken.templates.remove("access");
-    assert_eq!(
-        broken.resolve("leaf").unwrap_err(),
-        missing("template", "access")
-    );
-
-    let mut broken = config();
-    broken.subscription_lists.remove("events");
-    assert_eq!(
-        broken.resolve("leaf").unwrap_err(),
-        missing("subscription list", "events")
-    );
-
-    let mut broken = config();
-    broken.outputs.remove("logs");
-    assert_eq!(
-        broken.resolve("leaf").unwrap_err(),
-        missing("output", "logs")
-    );
+    type Break = fn(&mut Config);
+    let cases: [(Break, _, _); 3] = [
+        (|c| drop(c.templates.remove("access")), "template", "access"),
+        (
+            |c| drop(c.subscription_lists.remove("events")),
+            "subscription list",
+            "events",
+        ),
+        (
+            |c| c.outputs.retain(|name, _| name != "logs"),
+            "output",
+            "logs",
+        ),
+    ];
+    for (remove, kind, name) in cases {
+        let mut broken = config();
+        remove(&mut broken);
+        assert_eq!(broken.resolve("leaf").unwrap_err(), missing(kind, name));
+    }
 }
 
 #[test]

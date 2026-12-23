@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use astrawl::collect::{Event, OnEvent, TargetNotification, Timing, collect_target};
-use astrawl::config::{Account, Mode, ResolvedTarget, Secret, SubscriptionMode};
-use astrawl::connect::{Transport, Verification};
-use astrawl::proto::gnmi::typed_value;
-use support::client::{FAST_SAMPLE, subscription_list, target};
+use astrawl::config::{Mode, ResolvedTarget, SubscriptionMode};
+use support::client::{
+    FAST_SAMPLE, ON_CHANGE, number, receive, secure_target, subscription_list, target,
+};
 use support::proxy::Proxy;
-use support::{FakeTarget, PASSWORD, USERNAME};
+use support::{FakeTarget, PASSWORD, soon};
 use tokio::sync::mpsc;
 
 struct Retry {
@@ -55,7 +55,7 @@ fn start(target: ResolvedTarget, timing: Timing) -> Collector {
         }
     });
     tokio::spawn(async move {
-        collect_target(Arc::new(target), timing, sender, on_event)
+        collect_target(Arc::new(target), timing, sender, Some(on_event))
             .await
             .map_err(|e| e.to_string())
     });
@@ -69,28 +69,12 @@ impl Collector {
     /// Waits for the first sample of a subscription list, the fake target numbering
     /// them from 0, failing instead of hanging.
     async fn wait_for_subscription(&mut self) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let item = self
-                    .notifications
-                    .recv()
-                    .await
-                    .expect("the collector stopped");
-                let value = item.notification.update[0].val.as_ref();
-                if value.and_then(|v| v.value.as_ref()) == Some(&typed_value::Value::UintVal(0)) {
-                    return;
-                }
-            }
-        })
-        .await
-        .expect("no new subscription in time");
+        while number(&receive(&mut self.notifications).await) != 0 {}
     }
 
     async fn next_retry(&mut self) -> Retry {
-        tokio::time::timeout(Duration::from_secs(10), self.retries.recv())
-            .await
-            .expect("no retry in time")
-            .expect("the collector stopped")
+        let retry = soon(self.retries.recv()).await;
+        retry.expect("the collector stopped")
     }
 
     /// Fails if anything is retried within the time.
@@ -155,10 +139,7 @@ async fn a_target_which_stops_sending_is_detected() {
 #[tokio::test]
 async fn a_quiet_on_change_subscription_is_not_stalled() {
     let fake = FakeTarget::start().await;
-    let mode = Mode::Stream(SubscriptionMode::OnChange {
-        heartbeat_interval: None,
-    });
-    let mut collector = start(target(fake.address(), mode), impatient());
+    let mut collector = start(target(fake.address(), ON_CHANGE), impatient());
     collector.wait_for_subscription().await;
 
     collector.expect_no_retry(Duration::from_millis(800)).await;
@@ -203,18 +184,9 @@ async fn a_refused_subscription_does_not_stop_the_others() {
 }
 
 #[tokio::test]
-async fn a_wrong_password_waits_the_longest_delay() {
+async fn a_wrong_password_waits_the_authentication_delay() {
     let fake = FakeTarget::start_secure().await;
-    let mut target = target(fake.address(), FAST_SAMPLE);
-    target.transport = Transport::Tls {
-        verification: Verification::Disabled,
-        server_name: None,
-        identity: None,
-    };
-    target.credentials = Some(Account {
-        username: USERNAME.to_owned(),
-        password: Secret::new("wrong"),
-    });
+    let mut target = secure_target(&fake, "wrong", FAST_SAMPLE);
     target
         .subscription_lists
         .push(subscription_list("other", "/other", FAST_SAMPLE));
@@ -233,16 +205,7 @@ async fn a_wrong_password_waits_the_longest_delay() {
 #[tokio::test]
 async fn a_password_revoked_later_is_tried_once() {
     let fake = FakeTarget::start_secure().await;
-    let mut target = target(fake.address(), FAST_SAMPLE);
-    target.transport = Transport::Tls {
-        verification: Verification::Disabled,
-        server_name: None,
-        identity: None,
-    };
-    target.credentials = Some(Account {
-        username: USERNAME.to_owned(),
-        password: Secret::new(PASSWORD),
-    });
+    let mut target = secure_target(&fake, PASSWORD, FAST_SAMPLE);
     for name in ["second", "third", "fourth"] {
         let list = subscription_list(name, "/other", FAST_SAMPLE);
         target.subscription_lists.push(list);
@@ -280,16 +243,8 @@ async fn failures_after_some_data_are_still_backed_off() {
 async fn a_stuck_tls_handshake_is_abandoned() {
     let fake = FakeTarget::start_secure().await;
     let proxy = Proxy::start_stuck_once(fake.address()).await;
-    let mut target = target(proxy.address(), FAST_SAMPLE);
-    target.transport = Transport::Tls {
-        verification: Verification::Authority(fake.ca_certificate().expect("secure target")),
-        server_name: None,
-        identity: None,
-    };
-    target.credentials = Some(Account {
-        username: USERNAME.to_owned(),
-        password: Secret::new(PASSWORD),
-    });
+    let mut target = secure_target(&fake, PASSWORD, FAST_SAMPLE);
+    target.address = proxy.address();
     let mut collector = start(target, timing());
 
     let item = tokio::time::timeout(Duration::from_secs(30), collector.notifications.recv()).await;

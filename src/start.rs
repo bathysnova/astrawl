@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use astrawl::BoxError;
-use astrawl::api::{self, Identity};
+use astrawl::api::{self, CERTIFICATE_FILE, Identity, TOKEN_FILE};
 use astrawl::defaults;
 use astrawl::node::Node;
 use astrawl::store::Store;
@@ -26,7 +26,7 @@ pub(crate) struct Args {
     init: bool,
 
     /// Address and port the API listens on
-    #[arg(long, default_value_t = defaults::API_LISTEN)]
+    #[arg(long, default_value_t = defaults::API_LISTEN, value_parser = listen_address)]
     listen: SocketAddr,
 
     /// Another name or IP address of this node, for the API certificate
@@ -44,14 +44,30 @@ pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
         )
         .into());
     }
+    let first_start = !Store::exists(&args.data_dir);
     let mut store = Store::open(&args.data_dir, args.key_file.as_deref())?;
     store.initialize()?;
     let identity = Identity::load_or_create(&store, &args.names)?;
-    let listener = TcpListener::bind(args.listen).await?;
+    let listener = TcpListener::bind(args.listen)
+        .await
+        .map_err(|e| format!("cannot listen on {}: {e}", args.listen))?;
     let address = listener.local_addr()?;
 
     let (node, output_failure) = Node::start(store, std::io::stdout());
-    eprintln!("API on https://{address}");
+    let directory = args.data_dir.display();
+    eprintln!("node ready: API on https://{address}, data in {directory}");
+    if first_start {
+        eprintln!(
+            "to manage it from another machine, take {CERTIFICATE_FILE} and {TOKEN_FILE} \
+             from there"
+        );
+    }
+    let config = node.config();
+    let invalid = node.status().invalid.len();
+    eprintln!(
+        "{} targets, {invalid} of them not collected (see astrawl status)",
+        config.targets.len()
+    );
     let (failed, failure) = oneshot::channel();
     let stop = async move {
         tokio::select! {
@@ -61,11 +77,20 @@ pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
             }
         }
     };
+    let stop = async {
+        stop.await;
+        eprintln!("stopping");
+    };
     api::serve(listener, &identity, node, stop).await?;
     match failure.await {
         Ok(error) => Err(format!("cannot write the output: {error}").into()),
         Err(_) => Ok(()),
     }
+}
+
+fn listen_address(text: &str) -> Result<SocketAddr, String> {
+    text.parse()
+        .map_err(|_| "expected address:port, such as 0.0.0.0:7443".to_owned())
 }
 
 /// Completes on Ctrl-C or, on Unix, when asked to terminate.

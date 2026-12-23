@@ -16,6 +16,18 @@ pub fn is_valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
+/// The templates and targets whose own settings satisfy `uses`.
+fn settings_using(config: &Config, uses: impl Fn(&Settings) -> bool) -> Vec<String> {
+    let templates = config.templates.iter();
+    let templates = templates.filter(|(_, s)| uses(s));
+    let targets = config.targets.iter();
+    let targets = targets.filter(|(_, t)| uses(&t.settings));
+    templates
+        .map(|(name, _)| format!("template {name}"))
+        .chain(targets.map(|(name, _)| format!("target {name}")))
+        .collect()
+}
+
 /// A kind of configuration object.
 pub trait Object: Clone + PartialEq + Serialize + DeserializeOwned + Send + Sync + 'static {
     /// Its collection in URLs, such as `subscription-lists`.
@@ -28,6 +40,11 @@ pub trait Object: Clone + PartialEq + Serialize + DeserializeOwned + Send + Sync
 
     /// Same as [`Object::all`], to change them.
     fn all_mut(config: &mut Config) -> &mut BTreeMap<Name, Self>;
+
+    /// The objects referring to the one of this name, such as `target leaf1`.
+    fn users(_config: &Config, _name: &str) -> Vec<String> {
+        Vec::new()
+    }
 
     /// The part which may hold secrets.
     fn settings_mut(&mut self) -> Option<&mut Settings> {
@@ -45,6 +62,12 @@ impl Object for Settings {
 
     fn all_mut(config: &mut Config) -> &mut BTreeMap<Name, Self> {
         &mut config.templates
+    }
+
+    fn users(config: &Config, name: &str) -> Vec<String> {
+        let targets = config.targets.iter();
+        let using = targets.filter(|(_, t)| t.templates.iter().any(|n| n == name));
+        using.map(|(n, _)| format!("target {n}")).collect()
     }
 
     fn settings_mut(&mut self) -> Option<&mut Settings> {
@@ -80,6 +103,10 @@ impl Object for SubscriptionList {
     fn all_mut(config: &mut Config) -> &mut BTreeMap<Name, Self> {
         &mut config.subscription_lists
     }
+
+    fn users(config: &Config, name: &str) -> Vec<String> {
+        settings_using(config, |s| s.subscription_lists.contains(name))
+    }
 }
 
 impl Object for Output {
@@ -92,5 +119,13 @@ impl Object for Output {
 
     fn all_mut(config: &mut Config) -> &mut BTreeMap<Name, Self> {
         &mut config.outputs
+    }
+
+    fn users(config: &Config, name: &str) -> Vec<String> {
+        let mut users = settings_using(config, |s| s.outputs.contains(name));
+        let lists = config.subscription_lists.iter();
+        let using = lists.filter(|(_, list)| list.outputs.contains(name));
+        users.extend(using.map(|(n, _)| format!("subscription list {n}")));
+        users
     }
 }

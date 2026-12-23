@@ -16,6 +16,7 @@ const TOKEN_VARIABLE: &str = "ASTRAWL_TOKEN";
 
 /// Which node to talk to. On the machine of a node, nothing needs to be given.
 #[derive(clap::Args)]
+#[command(next_help_heading = "Node")]
 pub(crate) struct ApiFlags {
     /// Data directory of the local node, holding its certificate and token
     #[arg(long, global = true, env = "ASTRAWL_DATA_DIR", default_value = defaults::DATA_DIR)]
@@ -34,12 +35,16 @@ pub(crate) struct ApiFlags {
     #[arg(long, global = true)]
     token_file: Option<PathBuf>,
 
-    /// Print the answer of the node as JSON
+    /// Print the result as JSON; errors stay as text
     #[arg(long, global = true)]
     pub(crate) json: bool,
 }
 
-pub(crate) struct Node(Client);
+pub(crate) struct Node {
+    client: Client,
+    /// Where the token comes from.
+    source: String,
+}
 
 impl Node {
     pub(crate) fn new(flags: &ApiFlags) -> Result<Self, BoxError> {
@@ -50,18 +55,47 @@ impl Node {
         let local = |file: &str| flags.data_dir.join(file);
         let hint = "on another machine than the node, use --server, --ca and --token-file";
         let ca = flags.ca.clone().unwrap_or_else(|| local(CERTIFICATE_FILE));
+        if flags.ca.is_none() && matches!(ca.try_exists(), Ok(false)) {
+            let directory = flags.data_dir.display();
+            return Err(format!(
+                "no node in {directory}: start one with \"astrawl start --init\", \
+                 or reach another with --server, --ca and --token-file"
+            )
+            .into());
+        }
         let certificate = read(&ca).map_err(|e| format!("{e} ({hint})"))?;
-        let token = match (&flags.token_file, std::env::var(TOKEN_VARIABLE)) {
-            (Some(file), _) => read(file)?,
-            (None, Ok(token)) => token,
-            (None, Err(_)) => read(&local(TOKEN_FILE)).map_err(|e| format!("{e} ({hint})"))?,
+        let (token, source) = match (&flags.token_file, std::env::var(TOKEN_VARIABLE)) {
+            (Some(file), _) => (read(file)?, file.display().to_string()),
+            (None, Ok(token)) => (token, TOKEN_VARIABLE.to_owned()),
+            (None, Err(_)) => {
+                let file = local(TOKEN_FILE);
+                let token = read(&file).map_err(|e| format!("{e} ({hint})"))?;
+                (token, file.display().to_string())
+            }
         };
-        Ok(Self(Client::new(&server, &certificate, &token)?))
+        let client = Client::new(&server, &certificate, &token)
+            .map_err(|e| format!("{}: {e}", ca.display()))?;
+        Ok(Self { client, source })
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(HeaderName, &str)],
+        body: Option<&Value>,
+    ) -> Result<Answer, BoxError> {
+        let answer = self.client.send(method, path, headers, body).await?;
+        if answer.status == StatusCode::UNAUTHORIZED {
+            let source = &self.source;
+            return Err(format!("the node refused the token of {source}").into());
+        }
+        Ok(answer)
     }
 
     /// The object at `path`, or `None` if there is none.
     pub(crate) async fn find(&self, path: &str) -> Result<Option<Found>, BoxError> {
-        let answer = self.0.send(Method::GET, path, &[], None).await?;
+        let answer = self.send(Method::GET, path, &[], None).await?;
         if answer.status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -71,7 +105,7 @@ impl Node {
     }
 
     pub(crate) async fn get(&self, path: &str) -> Result<Value, BoxError> {
-        accept(self.0.send(Method::GET, path, &[], None).await?)
+        accept(self.send(Method::GET, path, &[], None).await?)
     }
 
     /// Writes an object, as long as `headers` allow it.
@@ -81,19 +115,21 @@ impl Node {
         object: &Value,
         headers: &[(HeaderName, &str)],
     ) -> Result<Written, BoxError> {
-        let answer = self
-            .0
-            .send(Method::PUT, path, headers, Some(object))
-            .await?;
+        let answer = self.send(Method::PUT, path, headers, Some(object)).await?;
         match answer.status {
             StatusCode::PRECONDITION_FAILED => Ok(Written::Stale),
-            _ => accept(answer).map(|_| Written::Done),
+            _ => {
+                let body = accept(answer)?;
+                Ok(Written::Done {
+                    targets: body["targets"].as_u64().unwrap_or(0),
+                })
+            }
         }
     }
 
     /// Whether there was something to delete.
     pub(crate) async fn delete(&self, path: &str) -> Result<bool, BoxError> {
-        let answer = self.0.send(Method::DELETE, path, &[], None).await?;
+        let answer = self.send(Method::DELETE, path, &[], None).await?;
         if answer.status == StatusCode::NOT_FOUND {
             return Ok(false);
         }
@@ -109,7 +145,8 @@ pub(crate) struct Found {
 
 /// How a write ended, other than in an error.
 pub(crate) enum Written {
-    Done,
+    /// It changed what this many targets do.
+    Done { targets: u64 },
     /// The object is not as expected anymore.
     Stale,
 }

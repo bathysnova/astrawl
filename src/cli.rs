@@ -10,7 +10,10 @@ use std::io::{self, BufRead, IsTerminal};
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use astrawl::config::{Object, Output, Settings, SubscriptionList, Target, is_valid_name};
+use astrawl::config::{
+    Mode, Object, Output, Settings, SubscriptionList, SubscriptionMode, Target, is_valid_name,
+};
+use astrawl::defaults;
 use astrawl::duration;
 use astrawl::proto::gnmi::Encoding;
 use astrawl::store::StoreError;
@@ -20,6 +23,7 @@ use serde_json::{Map, Value, json};
 
 use client::{ApiFlags, Found, Node, Written};
 use flags::{EncodingArg, ModeFlags, TlsFlags};
+use render::Change;
 
 type Fields = Map<String, Value>;
 
@@ -34,24 +38,27 @@ pub(crate) struct TargetCommand {
 #[derive(Subcommand)]
 enum TargetAction {
     /// Add a target
+    #[command(after_help = "Example:\n  astrawl target add leaf1 10.0.0.1 --template lab")]
     Add {
+        /// Name of the target: letters, digits, '.', '_' and '-'
         name: String,
         /// Host name or IP address, without a port
         address: String,
-        /// Template to inherit from, may be repeated
-        #[arg(long = "template")]
+        /// Template to inherit from, may be repeated; the first wins a conflict
+        #[arg(long = "template", value_name = "NAME")]
         templates: Vec<String>,
         #[command(flatten)]
         settings: Box<SettingsFlags>,
     },
     /// Change the given settings of a target; lists are replaced
     Set {
+        /// Name of the target: letters, digits, '.', '_' and '-'
         name: String,
         /// Host name or IP address, without a port
         #[arg(long)]
         address: Option<String>,
-        /// Template to inherit from, may be repeated
-        #[arg(long = "template")]
+        /// Template to inherit from, may be repeated; the first wins a conflict
+        #[arg(long = "template", value_name = "NAME")]
         templates: Vec<String>,
         #[command(flatten)]
         settings: Box<SettingsFlags>,
@@ -63,13 +70,17 @@ enum TargetAction {
     List,
     /// Show a target
     Show {
+        /// Name of the target: letters, digits, '.', '_' and '-'
         name: String,
         /// Show what it does once its templates are applied
         #[arg(long)]
         resolved: bool,
     },
     /// Remove a target
-    Delete { name: String },
+    Delete {
+        /// Name of the target
+        name: String,
+    },
 }
 
 #[derive(clap::Args)]
@@ -83,13 +94,17 @@ pub(crate) struct TemplateCommand {
 #[derive(Subcommand)]
 enum TemplateAction {
     /// Add a template
+    #[command(after_help = "Example:\n  astrawl template add lab --username admin \
+                            --subscription-list ifaces --output out")]
     Add {
+        /// Name of the template: letters, digits, '.', '_' and '-'
         name: String,
         #[command(flatten)]
         settings: Box<SettingsFlags>,
     },
     /// Change the given settings of a template; lists are replaced
     Set {
+        /// Name of the template: letters, digits, '.', '_' and '-'
         name: String,
         #[command(flatten)]
         settings: Box<SettingsFlags>,
@@ -100,9 +115,15 @@ enum TemplateAction {
     /// List the templates
     List,
     /// Show a template
-    Show { name: String },
+    Show {
+        /// Name of the template
+        name: String,
+    },
     /// Remove a template
-    Delete { name: String },
+    Delete {
+        /// Name of the template
+        name: String,
+    },
 }
 
 #[derive(clap::Args)]
@@ -116,13 +137,17 @@ pub(crate) struct SubscriptionListCommand {
 #[derive(Subcommand)]
 enum SubscriptionListAction {
     /// Add a subscription list
+    #[command(after_help = "Example:\n  astrawl subscription-list add ifaces \
+                            --path /interfaces/interface[name=eth0] --sample-interval 10s")]
     Add {
+        /// Name of the subscription list: letters, digits, '.', '_' and '-'
         name: String,
         #[command(flatten)]
         list: Box<ListFlags>,
     },
-    /// Change the given settings; any mode flag replaces the whole mode
+    /// Change the given settings; lists are replaced
     Set {
+        /// Name of the subscription list: letters, digits, '.', '_' and '-'
         name: String,
         #[command(flatten)]
         list: Box<ListFlags>,
@@ -133,9 +158,15 @@ enum SubscriptionListAction {
     /// List the subscription lists
     List,
     /// Show a subscription list
-    Show { name: String },
+    Show {
+        /// Name of the subscription list
+        name: String,
+    },
     /// Remove a subscription list
-    Delete { name: String },
+    Delete {
+        /// Name of the subscription list
+        name: String,
+    },
 }
 
 #[derive(clap::Args)]
@@ -149,41 +180,52 @@ pub(crate) struct OutputCommand {
 #[derive(Subcommand)]
 enum OutputAction {
     /// Add an output
+    #[command(after_help = "Example:\n  astrawl output add out")]
     Add {
+        /// Name of the output: letters, digits, '.', '_' and '-'
         name: String,
-        #[arg(long = "type", value_enum, default_value_t = OutputType::Stdout)]
+        #[arg(long = "type", value_name = "TYPE", value_enum, default_value_t = OutputType::Stdout)]
         kind: OutputType,
     },
     /// Change an output
     Set {
+        /// Name of the output: letters, digits, '.', '_' and '-'
         name: String,
-        #[arg(long = "type", value_enum)]
+        #[arg(long = "type", value_name = "TYPE", value_enum)]
         kind: OutputType,
     },
     /// List the outputs
     List,
     /// Show an output
-    Show { name: String },
+    Show {
+        /// Name of the output
+        name: String,
+    },
     /// Remove an output
-    Delete { name: String },
+    Delete {
+        /// Name of the output
+        name: String,
+    },
 }
 
 #[derive(clap::Args)]
 pub(crate) struct StatusCommand {
+    /// Only show this target
+    target: Option<String>,
     #[command(flatten)]
     api: ApiFlags,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum OutputType {
+    /// JSON lines on the standard output of the node
     Stdout,
 }
 
 /// What a target or a template can be given.
 #[derive(clap::Args)]
 struct SettingsFlags {
-    /// Port of the target
-    #[arg(long)]
+    #[arg(long, help = format!("Port of the target [{} if set nowhere]", defaults::PORT))]
     port: Option<u16>,
 
     /// Account on the target; its password is asked for, never an argument
@@ -194,20 +236,24 @@ struct SettingsFlags {
     #[arg(long)]
     password_stdin: bool,
 
-    /// Encoding asked from the target
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, help = format!(
+        "Encoding asked from the target [{} if set nowhere]",
+        defaults::ENCODING.as_str_name().to_lowercase()
+    ))]
     encoding: Option<EncodingArg>,
 
-    /// Longest delay before reconnecting, such as 30s
-    #[arg(long, value_parser = duration::parse)]
+    #[arg(long, value_parser = duration::parse, help = format!(
+        "Longest delay before reconnecting, such as 30s [{} if set nowhere]",
+        duration::format(defaults::RETRY_MAX)
+    ))]
     retry_max: Option<Duration>,
 
     /// Subscription list to collect, may be repeated
-    #[arg(long = "subscription-list")]
+    #[arg(long = "subscription-list", value_name = "NAME")]
     subscription_lists: Vec<String>,
 
     /// Output of the collected data, may be repeated
-    #[arg(long = "output")]
+    #[arg(long = "output", value_name = "NAME")]
     outputs: Vec<String>,
 
     #[command(flatten)]
@@ -217,23 +263,32 @@ struct SettingsFlags {
 #[derive(Clone, Copy, ValueEnum)]
 enum SettingField {
     Port,
+    #[value(alias = "tls")]
     Transport,
+    #[value(alias = "username")]
     Credentials,
     Encoding,
     RetryMax,
+    #[value(alias = "subscription-list")]
     SubscriptionLists,
+    #[value(alias = "output")]
     Outputs,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 enum TargetField {
     Port,
+    #[value(alias = "tls")]
     Transport,
+    #[value(alias = "username")]
     Credentials,
     Encoding,
     RetryMax,
+    #[value(alias = "subscription-list")]
     SubscriptionLists,
+    #[value(alias = "output")]
     Outputs,
+    #[value(alias = "template")]
     Templates,
 }
 
@@ -241,6 +296,7 @@ enum TargetField {
 enum ListField {
     Origin,
     Prefix,
+    #[value(alias = "output")]
     Outputs,
 }
 
@@ -290,8 +346,9 @@ impl SettingsFlags {
 /// What a subscription list can be given.
 #[derive(clap::Args)]
 struct ListFlags {
-    /// Path to subscribe to, may be repeated
-    #[arg(long = "path")]
+    /// Path to subscribe to, such as /interfaces/interface[name=eth0], may be
+    /// repeated
+    #[arg(long = "path", value_name = "PATH")]
     paths: Vec<String>,
 
     /// Schema origin of the paths, such as openconfig
@@ -307,7 +364,7 @@ struct ListFlags {
     updates_only: Option<bool>,
 
     /// Output replacing those of the targets, may be repeated
-    #[arg(long = "output")]
+    #[arg(long = "output", value_name = "NAME")]
     outputs: Vec<String>,
 
     #[command(flatten)]
@@ -327,7 +384,10 @@ impl ListFlags {
             object.insert("updates_only".to_owned(), updates_only.into());
         }
         if self.mode.given() || !object.contains_key("mode") {
-            object.insert("mode".to_owned(), serde_json::to_value(self.mode.mode()?)?);
+            let current = object.get("mode").cloned();
+            let current = current.map(serde_json::from_value).transpose()?;
+            let mode = serde_json::to_value(self.mode.mode(current)?)?;
+            object.insert("mode".to_owned(), mode);
         }
         Ok(())
     }
@@ -385,8 +445,42 @@ impl<T: Object> Objects<T> {
         format!("no {} named {name}", T::LABEL).into()
     }
 
-    fn done(&self, name: &str, what: &str) -> Result<(), BoxError> {
-        render::print(&format!("{} {name} {what}\n", T::LABEL))?;
+    /// Reports a write, with what it changed.
+    fn done(
+        &self,
+        name: &str,
+        what: &str,
+        changes: &[Change],
+        targets: Option<u64>,
+    ) -> Result<(), BoxError> {
+        let text = if self.json {
+            let changes: Map<_, _> = changes
+                .iter()
+                .map(|c| (c.field.clone(), json!({ "from": c.from, "to": c.to })))
+                .collect();
+            let mut done = json!({
+                "kind": T::LABEL, "name": name, "action": what, "changes": changes,
+            });
+            if let Some(targets) = targets {
+                done["targets"] = targets.into();
+            }
+            render::json(&done)
+        } else {
+            let mut text = format!("{} {name} {what}\n", T::LABEL);
+            for change in changes {
+                text.push_str(&format!("  {change}\n"));
+            }
+            // Saying it of a target itself would add nothing.
+            match targets {
+                _ if T::PATH == Target::PATH => {}
+                Some(0) => text.push_str("no target affected\n"),
+                Some(1) => text.push_str("applied to 1 target\n"),
+                Some(count) => text.push_str(&format!("applied to {count} targets\n")),
+                None => {}
+            }
+            text
+        };
+        render::print(&text)?;
         Ok(())
     }
 
@@ -406,13 +500,14 @@ impl<T: Object> Objects<T> {
         build(&mut object)?;
         let headers = [(header::IF_NONE_MATCH, "*")];
         match self.node.put(&path, &object, &headers).await? {
-            Written::Done => self.done(name, "added"),
+            Written::Done { .. } => self.done(name, "added", &[], None),
             Written::Stale => Err(exists().into()),
         }
     }
 
     /// Sends back an existing object once `change` has edited it. Secrets come
-    /// back hidden, which keeps them.
+    /// back hidden, which keeps them. Changing nothing succeeds, so that the
+    /// same command can be run again.
     async fn set(
         &self,
         name: &str,
@@ -423,13 +518,15 @@ impl<T: Object> Objects<T> {
         let Found { etag, mut body } = found.ok_or_else(|| self.missing(name))?;
         let before = body.clone();
         change(&mut body)?;
-        if body == before {
-            return Err("nothing to change".into());
+        // Compared as displayed: `90s` and its nanoseconds are the same.
+        let changes = render::changes(&before, &body);
+        if changes.is_empty() {
+            return self.done(name, "unchanged", &[], None);
         }
         let etag = etag.ok_or("the node gave no version")?;
         let headers = [(header::IF_MATCH, etag.as_str())];
         match self.node.put(&path, &body, &headers).await? {
-            Written::Done => self.done(name, "changed"),
+            Written::Done { targets } => self.done(name, "changed", &changes, Some(targets)),
             Written::Stale => {
                 Err(format!("{} {name} changed meanwhile: try again", T::LABEL).into())
             }
@@ -440,7 +537,7 @@ impl<T: Object> Objects<T> {
         if !self.node.delete(&self.path(name)?).await? {
             return Err(self.missing(name));
         }
-        self.done(name, "deleted")
+        self.done(name, "deleted", &[], None)
     }
 
     async fn show(&self, name: &str, resolved: bool) -> Result<(), BoxError> {
@@ -476,6 +573,10 @@ impl<T: Object> Objects<T> {
             .flatten()
             .map(|(name, object)| std::iter::once(name.clone()).chain(row(object)).collect())
             .collect();
+        if rows.is_empty() {
+            render::print(&format!("no {} yet\n", T::LABEL))?;
+            return Ok(());
+        }
         let titles: Vec<_> = std::iter::once("NAME")
             .chain(titles.iter().copied())
             .collect();
@@ -494,6 +595,18 @@ fn fields(
                 .as_object_mut()
                 .ok_or("unexpected answer of the node")?,
         )
+    }
+}
+
+/// A mode in a few words, such as `SAMPLE 1s`.
+fn mode_summary(mode: Mode) -> String {
+    match mode {
+        Mode::Once => "ONCE".to_owned(),
+        Mode::Stream(SubscriptionMode::TargetDefined) => "TARGET_DEFINED".to_owned(),
+        Mode::Stream(SubscriptionMode::OnChange { .. }) => "ON_CHANGE".to_owned(),
+        Mode::Stream(SubscriptionMode::Sample {
+            sample_interval, ..
+        }) => format!("SAMPLE {}", duration::format(sample_interval)),
     }
 }
 
@@ -530,7 +643,11 @@ pub(crate) async fn target(command: TargetCommand) -> Result<(), BoxError> {
                         settings.apply(object)
                     }),
                 )
-                .await
+                .await?;
+            if !command.api.json {
+                render::print("check it with: astrawl status\n")?;
+            }
+            Ok(())
         }
         TargetAction::Set {
             name,
@@ -555,9 +672,11 @@ pub(crate) async fn target(command: TargetCommand) -> Result<(), BoxError> {
         }
         TargetAction::List => {
             objects
-                .list(&["ADDRESS", "TEMPLATES", "SUBSCRIPTION LISTS"], |target| {
+                .list(&["ADDRESS", "PORT", "TEMPLATES", "OWN LISTS"], |target| {
+                    let port = target["port"].as_u64().map(|port| port.to_string());
                     vec![
                         target["address"].as_str().unwrap_or("-").to_owned(),
+                        port.unwrap_or_else(|| "-".to_owned()),
                         joined(&target["templates"]),
                         joined(&target["subscription_lists"]),
                     ]
@@ -615,6 +734,9 @@ pub(crate) async fn subscription_list(command: SubscriptionListCommand) -> Resul
     let objects = Objects::<SubscriptionList>::new(&command.api)?;
     match command.action {
         SubscriptionListAction::Add { name, list } => {
+            if list.paths.is_empty() {
+                return Err("--path is required".into());
+            }
             objects
                 .add(&name, fields(|object| list.apply(object)))
                 .await
@@ -633,13 +755,8 @@ pub(crate) async fn subscription_list(command: SubscriptionListCommand) -> Resul
         SubscriptionListAction::List => {
             objects
                 .list(&["MODE", "PATHS"], |list| {
-                    let mode = match &list["mode"] {
-                        Value::Object(stream) => match &stream["STREAM"] {
-                            Value::Object(mode) => mode.keys().next().cloned().unwrap_or_default(),
-                            mode => mode.as_str().unwrap_or("-").to_owned(),
-                        },
-                        mode => mode.as_str().unwrap_or("-").to_owned(),
-                    };
+                    let mode = serde_json::from_value(list["mode"].clone());
+                    let mode = mode.map_or_else(|_| "-".to_owned(), mode_summary);
                     vec![mode, joined(&list["paths"])]
                 })
                 .await
@@ -679,7 +796,7 @@ pub(crate) async fn status(command: StatusCommand) -> Result<(), BoxError> {
     let text = if command.api.json {
         render::json(&status)
     } else {
-        render::status(&status)
+        render::status(&status, command.target.as_deref())
     };
     render::print(&text)?;
     Ok(())

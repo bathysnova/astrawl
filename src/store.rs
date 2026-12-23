@@ -177,10 +177,14 @@ impl fmt::Display for StoreError {
                 // One broken template is reported by every target using it.
                 let shown: Vec<_> = problems.iter().take(SHOWN_PROBLEMS).collect();
                 let shown: Vec<_> = shown.iter().map(ToString::to_string).collect();
-                write!(f, "invalid configuration: {}", shown.join("; "))?;
+                write!(
+                    f,
+                    "change refused, nothing was saved:\n  {}",
+                    shown.join("\n  ")
+                )?;
                 match problems.len().saturating_sub(SHOWN_PROBLEMS) {
                     0 => Ok(()),
-                    more => write!(f, "; and {more} more"),
+                    more => write!(f, "\n  and {more} more"),
                 }
             }
         }

@@ -126,7 +126,7 @@ fn period(mode: Mode) -> Option<Duration> {
 
 /// An error followed by its causes, as transport errors hide them. Causes which
 /// only repeat what is already said are skipped.
-pub fn describe(error: &dyn Error) -> String {
+pub fn describe(error: &(dyn Error + 'static)) -> String {
     let mut text = error.to_string();
     let mut cause = error.source();
     while let Some(error) = cause {
@@ -136,7 +136,37 @@ pub fn describe(error: &dyn Error) -> String {
         }
         cause = error.source();
     }
-    text
+    match error.downcast_ref() {
+        Some(CollectError::Target(_)) => explain(text),
+        _ => text,
+    }
+}
+
+/// Rewords the usual failures to reach a target, whose causes are obscure.
+fn explain(text: String) -> String {
+    const CAUSES: [(&str, &str); 5] = [
+        ("Connection refused", "connection refused"),
+        ("failed to lookup address", "cannot resolve the address"),
+        (
+            "InvalidContentType",
+            "the target does not speak TLS: see --insecure",
+        ),
+        (
+            "frame with invalid size",
+            "no valid gRPC answer: the target may expect TLS",
+        ),
+        (
+            "UnknownIssuer",
+            "the target certificate is signed by an unknown authority: see --tls-ca",
+        ),
+    ];
+    if let Some((_, plain)) = CAUSES.iter().find(|(cause, _)| text.contains(cause)) {
+        (*plain).to_owned()
+    } else if text.contains("not valid for name") {
+        format!("{text}: see --tls-server-name")
+    } else {
+        text
+    }
 }
 
 /// Why a subscription list stopped.

@@ -49,7 +49,9 @@ impl Client {
         // IPv6 addresses are bracketed in URLs, but not in server names.
         let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())?;
         let mut roots = RootCertStore::empty();
-        roots.add(CertificateDer::from_pem_slice(certificate.as_bytes())?)?;
+        let certificate = CertificateDer::from_pem_slice(certificate.as_bytes())
+            .map_err(|_| "no PEM certificate in it")?;
+        roots.add(certificate)?;
         let tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
@@ -99,6 +101,16 @@ impl Client {
         timeout(defaults::API_REQUEST_TIMEOUT, exchange)
             .await
             .map_err(|_| format!("no answer from {}", self.server))?
-            .map_err(|e| format!("cannot reach the node at {}: {e}", self.server).into())
+            .map_err(|error| {
+                let text = error.to_string();
+                let reason = if text.contains("Connection refused") {
+                    "connection refused: is it running?"
+                } else if text.contains("BadSignature") || text.contains("UnknownIssuer") {
+                    "the certificate given is not the one of this node"
+                } else {
+                    &text
+                };
+                format!("cannot reach the node at {}: {reason}", self.server).into()
+            })
     }
 }

@@ -10,7 +10,8 @@
 //! point a target anywhere, which then receives its password.
 //!
 //! Objects are read with their version as `ETag`. A write can require it with
-//! `If-Match`, or that there is no object yet with `If-None-Match: *`.
+//! `If-Match`, or that there is no object yet with `If-None-Match: *`. A `PUT`
+//! answers `{"targets": n}`, the number of targets it changed the behaviour of.
 
 mod client;
 mod security;
@@ -142,10 +143,10 @@ async fn write<T: Object>(
     Path(name): Path<Name>,
     headers: HeaderMap,
     body: Result<Json<T>, JsonRejection>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let Json(mut object) =
         body.map_err(|rejection| ApiError(StatusCode::BAD_REQUEST, rejection.body_text()))?;
-    blocking(move || {
+    let targets = blocking(move || {
         node.update(|store, config| {
             check_version(&headers, store.version::<T>(&name))?;
             let objects = T::all_mut(config);
@@ -158,7 +159,7 @@ async fn write<T: Object>(
         })
     })
     .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(json!({ "targets": targets })))
 }
 
 async fn delete<T: Object>(
@@ -169,14 +170,30 @@ async fn delete<T: Object>(
     blocking(move || {
         node.update(|store, config| {
             check_version(&headers, store.version::<T>(&name))?;
-            let removed = T::all_mut(config).remove(&name);
-            removed
-                .map(drop)
-                .ok_or_else(|| ApiError::not_found("no such object"))
+            if !T::all(config).contains_key(&name) {
+                return Err(ApiError::not_found("no such object"));
+            }
+            let users = T::users(config, &name);
+            if !users.is_empty() {
+                return Err(in_use(T::LABEL, &name, &users));
+            }
+            T::all_mut(config).remove(&name);
+            Ok(())
         })
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Why an object cannot be removed yet.
+fn in_use(label: &str, name: &str, users: &[String]) -> ApiError {
+    const SHOWN: usize = 5;
+    let mut list = users[..users.len().min(SHOWN)].join(", ");
+    if users.len() > SHOWN {
+        list = format!("{list} and {} more", users.len() - SHOWN);
+    }
+    let message = format!("{label} {name} is used by {list}: remove it from them first");
+    ApiError(StatusCode::CONFLICT, message)
 }
 
 /// How a version is written in `ETag`, `If-Match` and `If-None-Match`.
@@ -201,9 +218,9 @@ fn check_version(headers: &HeaderMap, version: Option<u64>) -> Result<(), ApiErr
 }
 
 /// Runs a change away from the threads serving requests, as it writes to disk.
-async fn blocking(
-    change: impl FnOnce() -> Result<(), ApiError> + Send + 'static,
-) -> Result<(), ApiError> {
+async fn blocking<T: Send + 'static>(
+    change: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
     let failed = |e: JoinError| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     tokio::task::spawn_blocking(change).await.map_err(failed)?
 }

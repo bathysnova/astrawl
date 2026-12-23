@@ -159,9 +159,8 @@ async fn mistakes_are_explained() {
         ("target add leaf other", "already exists"),
         ("target set spine --port 1", "no target named spine"),
         ("target delete spine", "no target named spine"),
-        ("target set leaf", "nothing to change"),
         ("target show ../status", "invalid name"),
-        ("output delete out", "invalid configuration"),
+        ("output delete out", "output out is used by template lab"),
         ("template add other --username x", "--password-stdin"),
         (
             "subscription-list set system --mode once --sample-interval 1s",
@@ -198,4 +197,35 @@ async fn a_tls_flag_keeps_the_other_tls_settings() {
     let tls = &template["transport"]["tls"];
     assert_eq!(tls["server_name"], json!("localhost"));
     assert_eq!(tls["verification"], json!("disabled"));
+}
+
+#[tokio::test]
+async fn a_change_is_shown_without_secrets_and_keeps_the_mode() {
+    let (_running, cli) = configured().await;
+
+    let printed = cli
+        .ok("subscription-list set system --suppress-redundant")
+        .await;
+    assert!(
+        printed.contains("mode.STREAM.SAMPLE.suppress_redundant: false -> true"),
+        "{printed}"
+    );
+    // The interval was not named, so it stays.
+    assert!(!printed.contains("sample_interval"), "{printed}");
+
+    let set = "template set lab --password-stdin";
+    let ran = cli.run_with(set, "another-secret\n").await;
+    assert!(ran.success, "{}", ran.stderr);
+    assert!(
+        ran.stdout.contains("credentials.password: replaced"),
+        "{}",
+        ran.stdout
+    );
+    assert!(!ran.stdout.contains("another-secret"), "{}", ran.stdout);
+    assert!(ran.stdout.contains("applied to 1 target"), "{}", ran.stdout);
+
+    // Run again, the same command succeeds and says it did nothing.
+    cli.ok("template set lab --retry-max 90s").await;
+    let again = cli.ok("template set lab --retry-max 1m30s").await;
+    assert_eq!(again, "template lab unchanged\n");
 }

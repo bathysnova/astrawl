@@ -25,6 +25,8 @@ pub struct Collection {
     pub last_received: Option<u64>,
     /// Why the last attempt failed, until the subscription works again.
     pub error: Option<String>,
+    /// Milliseconds since the Unix epoch of the next attempt, after a failure.
+    pub retry_at: Option<u64>,
 }
 
 /// State of the collections of a node.
@@ -85,15 +87,25 @@ impl Node {
 
         let told = status.clone();
         let on_event: OnEvent = Arc::new(move |target, list, event| {
-            let error = match event {
-                Event::Synced => None,
+            let (error, retry_at) = match event {
+                Event::Synced => (None, None),
                 Event::Retrying { error, delay } => {
-                    let error = describe(error);
-                    eprintln!("{target}/{list}: {error}; retrying in {delay:.1?}");
-                    Some(error)
+                    let delay = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                    let at = now_millis().saturating_add(delay);
+                    (Some(describe(error)), Some(at))
                 }
             };
-            update_collection(&told, target, list, |c| c.error = error);
+            update_collection(&told, target, list, |c| {
+                // Only news, not every attempt at an unreachable target.
+                if c.error != error {
+                    match &error {
+                        Some(error) => eprintln!("{target}/{list}: {error}; retrying"),
+                        None => eprintln!("{target}/{list}: working again"),
+                    }
+                }
+                c.error = error;
+                c.retry_at = retry_at;
+            });
         });
         let collector = Collector::new(Timing::default(), notifications, on_event);
         let node = Arc::new(Self {
@@ -114,17 +126,20 @@ impl Node {
         read(&lock(&self.state).store)
     }
 
-    /// Saves a change, then collects accordingly. See [`Store::update`].
+    /// Saves a change, then collects accordingly. See [`Store::update`]. Returns
+    /// how many targets it changed the behaviour of.
     ///
     /// `change` also sees the store as it is, and can refuse.
     pub fn update<E: From<StoreError>>(
         &self,
         change: impl FnOnce(&Store, &mut Config) -> Result<(), E>,
-    ) -> Result<(), E> {
+    ) -> Result<usize, E> {
         let mut state = lock(&self.state);
+        let before = state.store.snapshot();
         state.store.try_update(change)?;
+        let changed = before.targets_changed(state.store.config());
         self.reconcile(&mut state);
-        Ok(())
+        Ok(changed)
     }
 
     /// How the collections go.

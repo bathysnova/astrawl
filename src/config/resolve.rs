@@ -104,19 +104,28 @@ impl fmt::Display for ResolveError {
                 templates: [first, second],
             } => write!(
                 f,
-                "templates {first} and {second} set different values of {setting}"
+                "templates {first} and {second} set different values of {setting}: \
+                 set it on the target to settle it"
             ),
-            Self::InvalidAddress(address) => write!(
-                f,
-                "{address:?} is not a host name or an IP address (no zone): \
-                 the port goes in its own setting"
+            Self::InvalidAddress(address) => match address.rsplit_once(':') {
+                Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => write!(
+                    f,
+                    "{address} holds a port: give {host} as the address and {port} as the port"
+                ),
+                _ => write!(f, "{address:?} is not a host name or an IP address"),
+            },
+            Self::InvalidSetting { setting, reason } => write!(f, "{setting} {reason}"),
+            Self::CredentialsInPlaintext => f.write_str(
+                "it has credentials, of its own or from a template, \
+                 which are not sent without TLS",
             ),
-            Self::InvalidSetting { setting, reason } => write!(f, "{setting}: {reason}"),
-            Self::CredentialsInPlaintext => {
-                f.write_str("credentials are not sent over a plaintext connection")
+            Self::NoSubscriptionList => {
+                f.write_str("collects nothing: give it or its template a subscription list")
             }
-            Self::NoSubscriptionList => f.write_str("no subscription list"),
-            Self::NoOutput(name) => write!(f, "no output for subscription list {name}"),
+            Self::NoOutput(name) => write!(
+                f,
+                "no output for subscription list {name}: give the target or its template one"
+            ),
             Self::InvalidSubscriptionList { name, reason } => {
                 write!(f, "subscription list {name}: {reason}")
             }
@@ -193,6 +202,15 @@ impl Config {
         self.resolver().resolve(target_name)
     }
 
+    /// How many targets of `after` do not behave as they do in `self`.
+    pub(crate) fn targets_changed(&self, after: &Config) -> usize {
+        let (mut old, mut new) = (self.resolver(), after.resolver());
+        let names = after.targets.keys();
+        names
+            .filter(|name| old.resolve(name) != new.resolve(name))
+            .count()
+    }
+
     /// To resolve many targets, doing the work they share once.
     pub(crate) fn resolver(&self) -> Resolver<'_> {
         Resolver {
@@ -246,7 +264,7 @@ impl Resolver<'_> {
         {
             errors.push(ResolveError::InvalidSetting {
                 setting: "password",
-                reason: "it is sealed, give its value".to_owned(),
+                reason: "is sealed, give its value".to_owned(),
             });
         }
         if credentials.is_some() && matches!(transport, Transport::Plaintext) {
@@ -405,7 +423,7 @@ fn check_retry_max(retry_max: Duration) -> Result<(), ResolveError> {
     if retry_max < defaults::RETRY_MAX_FLOOR {
         return Err(ResolveError::InvalidSetting {
             setting: "retry_max",
-            reason: format!("at least {:?}", defaults::RETRY_MAX_FLOOR),
+            reason: format!("must be at least {:?}", defaults::RETRY_MAX_FLOOR),
         });
     }
     Ok(())
@@ -414,7 +432,7 @@ fn check_retry_max(retry_max: Duration) -> Result<(), ResolveError> {
 fn invalid_port() -> ResolveError {
     ResolveError::InvalidSetting {
         setting: "port",
-        reason: "0 is not a port".to_owned(),
+        reason: "must be between 1 and 65535".to_owned(),
     }
 }
 
@@ -429,7 +447,11 @@ pub struct Problem {
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.object, self.error)
+        match &self.error {
+            // The error already names the object.
+            ResolveError::InvalidSubscriptionList { .. } => self.error.fmt(f),
+            error => write!(f, "{}: {error}", self.object),
+        }
     }
 }
 

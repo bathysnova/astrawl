@@ -11,7 +11,17 @@ use astrawl::collect::describe;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    about,
+    after_help = "Getting started:
+  astrawl start --init
+  astrawl output add out
+  astrawl subscription-list add ifaces --path /interfaces --sample-interval 10s
+  astrawl template add lab --username admin --subscription-list ifaces --output out
+  astrawl target add leaf1 10.0.0.1 --template lab
+  astrawl status"
+)]
 struct Args {
     #[command(subcommand)]
     command: Command,
@@ -19,19 +29,19 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run a node
+    /// Run a node: collect, and serve the API
     Start(start::Args),
     /// Print what one subscription receives, to debug a target
     Subscribe(Box<subscribe::Args>),
     /// Manage the devices to collect from
     Target(cli::TargetCommand),
-    /// Manage the settings targets inherit
+    /// Manage the templates: settings targets inherit
     Template(cli::TemplateCommand),
-    /// Manage the data to collect
+    /// Manage the subscription lists: the data to collect, and how often
     SubscriptionList(cli::SubscriptionListCommand),
-    /// Manage the destinations of the data
+    /// Manage the outputs: where the collected data goes
     Output(cli::OutputCommand),
-    /// Show how the collections of a node go
+    /// Show what is collected, and what fails
     Status(cli::StatusCommand),
 }
 

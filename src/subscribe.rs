@@ -59,13 +59,15 @@ pub(crate) struct Args {
 pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
     let (host, port) = split_address(&args.address)?;
     let once = args.mode.once();
-    let mode = args.mode.mode()?;
+    let mode = args.mode.mode(None)?;
     let transport = serde_json::from_value(args.tls.merge(None)?)?;
     let credentials = match args.username {
         Some(username) => {
             let password = std::env::var(PASSWORD_VARIABLE)
                 .map(Secret::new)
-                .map_err(|e| format!("{PASSWORD_VARIABLE}: {e}"))?;
+                .map_err(|e| {
+                    format!("--username needs the password in {PASSWORD_VARIABLE}: {e}")
+                })?;
             Some(Account { username, password })
         }
         None => None,

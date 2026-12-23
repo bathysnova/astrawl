@@ -21,7 +21,7 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 async fn created(node: &TestNode, path: &str, body: Value) {
     let (status, response) = node.put(path, body).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{path}: {response}");
+    assert_eq!(status, StatusCode::OK, "{path}: {response}");
 }
 
 /// A node collecting `/system` from a secured fake target, as `leaf`.
@@ -253,12 +253,12 @@ async fn a_write_on_an_outdated_version_is_refused() {
         (answer.status.as_u16(), answer.etag)
     };
 
-    assert_eq!(send(Method::PUT, &absent, body(1)).await.0, 204);
+    assert_eq!(send(Method::PUT, &absent, body(1)).await.0, 200);
     assert_eq!(send(Method::PUT, &absent, body(2)).await.0, 412);
 
     let version = send(Method::GET, &[], None).await.1.expect("a version");
     let current = [(header::IF_MATCH, version.as_str())];
-    assert_eq!(send(Method::PUT, &current, body(3)).await.0, 204);
+    assert_eq!(send(Method::PUT, &current, body(3)).await.0, 200);
 
     // As a second administrator who read before that change.
     assert_eq!(send(Method::PUT, &current, body(4)).await.0, 412);

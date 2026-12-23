@@ -144,8 +144,9 @@ pub fn describe(error: &(dyn Error + 'static)) -> String {
 
 /// Rewords the usual failures to reach a target, whose causes are obscure.
 fn explain(text: String) -> String {
-    const CAUSES: [(&str, &str); 5] = [
+    const CAUSES: [(&str, &str); 6] = [
         ("Connection refused", "connection refused"),
+        ("close_notify", "the connection was closed without warning"),
         ("failed to lookup address", "cannot resolve the address"),
         (
             "InvalidContentType",
@@ -490,13 +491,13 @@ impl Call {
                         .map_err(|_| CollectError::NoReader)?;
                 }
                 Some(subscribe_response::Response::SyncResponse(_)) => {
+                    if let Some(on_event) = on_event {
+                        self.tell(on_event, Event::Synced);
+                    }
                     if list.mode == Mode::Once {
                         return Ok(());
                     }
                     stall = period(list.mode).map(|p| self.timing.stall_after(p));
-                    if let Some(on_event) = on_event {
-                        self.tell(on_event, Event::Synced);
-                    }
                 }
                 Some(subscribe_response::Response::Error(error)) => {
                     let status = tonic::Status::unknown(error.message);
@@ -683,5 +684,15 @@ mod tests {
         assert_eq!(period(on_change(heartbeat)), None);
         assert_eq!(period(Mode::Stream(SubscriptionMode::TargetDefined)), None);
         assert_eq!(period(Mode::Once), None);
+    }
+
+    #[test]
+    fn a_cut_connection_is_said_plainly() {
+        let cause = "h2 protocol error: peer closed connection without sending TLS close_notify";
+        let error = CollectError::Target(tonic::Status::unknown(cause));
+        assert_eq!(
+            describe(&error),
+            "the connection was closed without warning"
+        );
     }
 }

@@ -100,6 +100,25 @@ async fn a_target_added_through_the_api_is_collected() {
 }
 
 #[tokio::test]
+async fn a_list_without_data_is_synced() {
+    let (_fake, node) = configured().await;
+    // Only the end of the initial state is sent, until something changes.
+    let list = json!({
+        "paths": ["/system"],
+        "mode": {"STREAM": {"ON_CHANGE": {}}},
+        "updates_only": true,
+    });
+    node.put("/v1/subscription-lists/system", list).await;
+
+    let synced = |status: &Value| status["targets"]["leaf"]["system"]["synced"] == true;
+    let status = wait_for_status(&node, synced).await;
+
+    let collection = &status["targets"]["leaf"]["system"];
+    assert_eq!(collection["last_received"], Value::Null);
+    assert_eq!(collection["error"], Value::Null);
+}
+
+#[tokio::test]
 async fn a_restarted_node_collects_again() {
     let (_fake, node) = configured().await;
     wait_for_status(&node, receives).await;

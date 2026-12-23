@@ -23,6 +23,10 @@ const QUEUE: usize = 1024;
 pub struct Collection {
     /// Milliseconds since the Unix epoch of the last data.
     pub last_received: Option<u64>,
+    /// The target has sent its whole state, possibly without any data, and the
+    /// call has not failed since. A `ONCE` list ends there, and tells nothing of
+    /// the target afterwards.
+    pub synced: bool,
     /// Why the last attempt failed, until the subscription works again.
     pub error: Option<String>,
     /// Milliseconds since the Unix epoch of the next attempt, after a failure.
@@ -87,6 +91,7 @@ impl Node {
 
         let told = status.clone();
         let on_event: OnEvent = Arc::new(move |target, list, event| {
+            let synced = matches!(event, Event::Synced);
             let (error, retry_at) = match event {
                 Event::Synced => (None, None),
                 Event::Retrying { error, delay } => {
@@ -103,6 +108,7 @@ impl Node {
                         None => eprintln!("{target}/{list}: working again"),
                     }
                 }
+                c.synced = synced;
                 c.error = error;
                 c.retry_at = retry_at;
             });

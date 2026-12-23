@@ -225,7 +225,7 @@ pub(crate) fn status(status: &Value, only: Option<&str>) -> String {
                         format!("{error} (retrying in {})", duration::format(left))
                     }
                 }
-                None if last.is_some() => {
+                None if last.is_some() || collection["synced"] == true => {
                     ok += 1;
                     "ok".to_owned()
                 }

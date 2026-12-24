@@ -2,6 +2,8 @@
 
 mod support;
 
+use std::time::Duration;
+
 use std::fs;
 
 use astrawl::cluster::{self, JoinToken, Joiner};
@@ -74,8 +76,8 @@ async fn a_node_joins_and_holds_the_same_objects() {
     assert_eq!(identity.authority, member.certificate());
     assert_eq!(identity.token, member.token);
     let (_, nodes) = member.get("/v1/nodes").await;
-    assert_eq!(nodes["second"]["id"], identity.node_id.as_str());
-    assert!(nodes["first"].is_object(), "{nodes}");
+    assert_eq!(nodes[&identity.node_id]["name"], "second", "{nodes}");
+    assert_eq!(nodes.as_object().expect("nodes").len(), 2, "{nodes}");
 }
 
 #[tokio::test]
@@ -268,4 +270,74 @@ async fn a_replaced_api_token_is_replaced_everywhere() {
         .send(&renewed, Method::GET, "/v1/outputs", &[], None)
         .await;
     assert_eq!(new.status, StatusCode::OK);
+}
+
+/// The identifier of the node of this name, as `node` knows it.
+async fn id_of(node: &TestNode, name: &str) -> Option<String> {
+    let (_, nodes) = node.get("/v1/nodes").await;
+    let mut nodes = nodes.as_object().expect("nodes").iter();
+    let found = nodes.find(|(_, node)| node["name"] == name);
+    found.map(|(id, _)| id.clone())
+}
+
+#[tokio::test]
+async fn a_connection_lost_without_a_word_is_replaced() {
+    // Both directions: one left alone would repair the other.
+    let first = TestNode::start_relayed("first", None).await;
+    let (_, token) = token(&first).await;
+    let second = TestNode::start_relayed("second", Some(&token)).await;
+    add_output(&first, "before").await;
+    add_output(&second, "also").await;
+
+    for node in [&first, &second] {
+        node.relay.as_ref().expect("relayed").freeze();
+    }
+    add_output(&first, "after").await;
+
+    tokio::time::timeout(Duration::from_secs(40), async {
+        while second.get("/v1/outputs/after").await.0 != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("never received");
+}
+
+#[tokio::test]
+async fn a_node_which_answers_is_removed_only_by_force_and_then_stops() {
+    let first = TestNode::start_listening("first").await;
+    let (_, token) = token(&first).await;
+    let second = TestNode::join("second", &token).await;
+
+    let (status, body) = first.delete("/v1/nodes/second").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = first.delete("/v1/nodes/first").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = first.delete("/v1/nodes/second?force=true").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(id_of(&first, "second").await, None);
+    let (_, tokens) = first.get("/v1/join-tokens").await;
+    assert_eq!(tokens, json!({}), "tokens it knew are still valid");
+
+    // It learns it at its next call.
+    add_output(&second, "too-late").await;
+    let reason = second.failed().await;
+    assert!(reason.contains("removed"), "{reason}");
+    assert_eq!(
+        first.get("/v1/outputs/too-late").await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn a_token_names_the_node_which_created_it_first() {
+    let first = TestNode::start_listening("first").await;
+    let (_, token) = token(&first).await;
+    let second = TestNode::join("second", &token).await;
+
+    for node in [&first, &second] {
+        let (_, token) = self::token(node).await;
+        assert_eq!(token.addresses[0], node.cluster_address());
+        assert_eq!(token.addresses.len(), 2);
+    }
 }

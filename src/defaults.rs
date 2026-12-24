@@ -100,9 +100,6 @@ pub const FINISH_READ: Duration = Duration::from_secs(1);
 /// 10 s Docker leaves before killing.
 pub const STOP_TIMEOUT: &str = "8s";
 
-/// Where the other nodes reach a node, when it listens for them.
-pub const CLUSTER_PORT: u16 = 7444;
-
 /// Largest message a node accepts from a caller it has not identified.
 pub const MAX_JOIN_REQUEST_SIZE: usize = 64 * 1024;
 
@@ -127,3 +124,9 @@ pub const CLOCK_WARNING: Duration = Duration::from_secs(5);
 
 /// How long a join token is valid, unless asked otherwise.
 pub const JOIN_TOKEN_TTL: Duration = Duration::from_secs(3600);
+
+/// How often a connection between nodes is probed, and how long the answer is
+/// waited for before the connection is replaced. Together they stay under
+/// [`CLUSTER_CALL_TIMEOUT`], so that a dead one costs a single call.
+pub const CLUSTER_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3);
+pub const CLUSTER_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(3);

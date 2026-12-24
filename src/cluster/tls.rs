@@ -13,7 +13,7 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{
     CertificateError, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
 };
-use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+use tonic::transport::{ClientTlsConfig, Endpoint};
 
 use super::SERVER_NAME;
 use super::token::fingerprint;
@@ -50,12 +50,12 @@ pub(super) fn channel(
     Endpoint::from_shared(format!("https://{address}"))?
         .connect_timeout(defaults::CONNECT_TIMEOUT)
         .timeout(defaults::CLUSTER_CALL_TIMEOUT)
+        // A connection silently lost, as to a firewall forgetting it, would
+        // otherwise be reused forever.
+        .http2_keep_alive_interval(defaults::CLUSTER_KEEPALIVE_INTERVAL)
+        .keep_alive_timeout(defaults::CLUSTER_KEEPALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
         .tls_config_with_verifier(tls, Arc::new(verifier))
-}
-
-/// Same as [`channel`], connecting when first used.
-pub(super) fn lazy(endpoint: Endpoint) -> Channel {
-    endpoint.connect_lazy()
 }
 
 /// Verifies against a CA known by its fingerprint, whose certificate the server

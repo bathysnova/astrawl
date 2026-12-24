@@ -2,24 +2,22 @@
 //! travel in clear, in a field of their own, so that nothing else ever holds one.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use aws_lc_rs::digest;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::{Store, StoreError, Version, Versioned, Versions};
+use super::{CLUSTER, JOIN_TOKENS, NODES, State, Store, StoreError, Version};
 use crate::config::{
     Config, Object, Output, Secret, Settings, SubscriptionList, Target, is_valid_name,
 };
 use crate::identity::{Cluster, TOKEN_FILE};
 use crate::proto::cluster;
 
-const CLUSTER: &str = "cluster";
-const NODES: &str = "nodes";
-const JOIN_TOKENS: &str = "join-tokens";
-
 /// What of [`Cluster`] is not secret.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Public {
     ca_certificate: String,
 }
@@ -73,40 +71,25 @@ fn supersedes(kind: &str, new: (&Version, bool), old: Option<(&Version, bool)>) 
 impl Store {
     /// Every key and version, removed objects included, in a fixed order.
     fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
-        let cluster = self.cluster.iter().map(|(version, _)| Entry {
-            kind: CLUSTER,
-            name: "",
-            version,
-            removed: false,
-        });
-        let config = self.versions.iter().map(|((kind, name), version)| Entry {
+        let versions = self.state.versions.iter();
+        versions.map(|((kind, name), version)| Entry {
             kind,
             name,
             version,
             removed: !self.holds(kind, name),
-        });
-        let nodes = self.nodes.iter().map(|(name, entry)| Entry {
-            kind: NODES,
-            name,
-            version: &entry.version,
-            removed: entry.value.is_none(),
-        });
-        let tokens = self.join_tokens.iter().map(|(name, entry)| Entry {
-            kind: JOIN_TOKENS,
-            name,
-            version: &entry.version,
-            removed: entry.value.is_none(),
-        });
-        cluster.chain(config).chain(nodes).chain(tokens)
+        })
     }
 
     fn holds(&self, kind: &str, name: &str) -> bool {
-        let config = &self.config;
+        let state = &self.state;
         match kind {
-            Settings::PATH => config.templates.contains_key(name),
-            Target::PATH => config.targets.contains_key(name),
-            SubscriptionList::PATH => config.subscription_lists.contains_key(name),
-            Output::PATH => config.outputs.contains_key(name),
+            CLUSTER => state.cluster.is_some(),
+            NODES => state.nodes.contains_key(name),
+            JOIN_TOKENS => state.join_tokens.contains_key(name),
+            Settings::PATH => state.config.templates.contains_key(name),
+            Target::PATH => state.config.targets.contains_key(name),
+            SubscriptionList::PATH => state.config.subscription_lists.contains_key(name),
+            Output::PATH => state.config.outputs.contains_key(name),
             _ => false,
         }
     }
@@ -198,9 +181,10 @@ impl Store {
         let mut secrets = HashMap::new();
         let value = match entry.kind {
             CLUSTER => self
+                .state
                 .cluster
                 .as_ref()
-                .map(|(_, shared)| {
+                .map(|shared| {
                     secrets.insert("ca_key".to_owned(), shared.ca_key.clone());
                     secrets.insert("api_token".to_owned(), shared.api_token.clone());
                     json(&Public {
@@ -208,8 +192,13 @@ impl Store {
                     })
                 })
                 .transpose()?,
-            NODES => present(&self.nodes, entry.name)?,
-            JOIN_TOKENS => present(&self.join_tokens, entry.name)?,
+            NODES => self.state.nodes.get(entry.name).map(json).transpose()?,
+            JOIN_TOKENS => self
+                .state
+                .join_tokens
+                .get(entry.name)
+                .map(json)
+                .transpose()?,
             Settings::PATH => self.value::<Settings>(entry.name, &mut secrets)?,
             Target::PATH => self.value::<Target>(entry.name, &mut secrets)?,
             SubscriptionList::PATH => self.value::<SubscriptionList>(entry.name, &mut secrets)?,
@@ -230,7 +219,7 @@ impl Store {
         name: &str,
         secrets: &mut HashMap<String, String>,
     ) -> Result<Option<String>, StoreError> {
-        let Some(mut value) = T::all(&self.config).get(name).cloned() else {
+        let Some(mut value) = T::all(self.config()).get(name).cloned() else {
             return Ok(None);
         };
         if let Some(settings) = value.settings_mut() {
@@ -247,110 +236,117 @@ impl Store {
     /// Takes what is newer than what is here, and saves it. Returns whether
     /// anything was. The order in which objects arrive does not matter, and
     /// nothing is refused for breaking the configuration: nodes would diverge.
+    ///
+    /// An object which cannot be read, such as one of a newer version, is left
+    /// aside and reported once; it is asked for again at each synchronisation.
     pub(crate) fn merge(&mut self, objects: Vec<cluster::Object>) -> Result<bool, StoreError> {
-        let mut config = Config::clone(&self.config);
-        let mut versions = self.versions.clone();
-        let before = (
-            self.cluster.clone(),
-            self.nodes.clone(),
-            self.join_tokens.clone(),
-        );
-        let merged = objects.into_iter().try_fold(false, |changed, object| {
-            Ok::<_, StoreError>(self.take(object, &mut config, &mut versions)? || changed)
-        });
-        let saved = match merged {
-            Ok(true) => self.save(&config, &versions).map(|()| true),
-            other => other,
-        };
-        let changed = match saved {
-            Ok(changed) => changed,
-            Err(error) => {
-                (self.cluster, self.nodes, self.join_tokens) = before;
-                return Err(error);
+        let mut next = self.state.clone();
+        let mut changed = false;
+        for object in objects {
+            let label = object
+                .key
+                .as_ref()
+                .map(|k| format!("{}/{}", k.kind, k.name));
+            match take(&mut next, object) {
+                Ok(taken) => changed |= taken,
+                Err(error) => {
+                    let label = label.unwrap_or_default();
+                    if self.skipped.insert(label.clone()) {
+                        eprintln!("warning: {label} of another node is left aside: {error}");
+                    }
+                }
             }
-        };
+        }
         if changed {
-            self.problems = config.problems();
-            self.config = config.into();
-            self.versions = versions;
-            self.write_token()?;
+            self.commit(next)?;
+            self.refresh_token();
         }
         Ok(changed)
     }
 
-    /// Takes the state of the cluster being joined. Only for a store which has
-    /// none yet.
+    /// Takes the state of the cluster being joined, entirely or not at all. Only
+    /// for a store which has none yet.
     pub(crate) fn import(&mut self, objects: Vec<cluster::Object>) -> Result<(), StoreError> {
         if Self::exists(&self.directory) {
             return Err(invalid("there is a configuration already"));
         }
-        let shared = |o: &cluster::Object| o.key.as_ref().is_some_and(|k| k.kind == CLUSTER);
-        if !objects.iter().any(shared) {
+        let mut next = self.state.clone();
+        for object in objects {
+            take(&mut next, object)?;
+        }
+        if next.cluster.is_none() {
             return Err(invalid("no cluster"));
         }
-        self.merge(objects).map(drop)
+        self.commit(next)?;
+        self.refresh_token();
+        Ok(())
     }
 
-    /// Keeps the copy of the API token for local clients up to date.
-    pub(super) fn write_token(&self) -> Result<(), StoreError> {
-        match &self.cluster {
-            Some((_, shared)) => self.write_file(TOKEN_FILE, &shared.api_token),
-            None => Ok(()),
+    /// Keeps the copy of the API token for local clients up to date. The token is
+    /// saved whether or not this works, so a failure is only reported.
+    pub(super) fn refresh_token(&self) {
+        if let Some(shared) = &self.state.cluster
+            && let Err(error) = self.write_file(TOKEN_FILE, &shared.api_token)
+        {
+            eprintln!("warning: the API token file was not updated: {error}");
         }
     }
+}
 
-    /// Applies one object to the state being built, if it is newer.
-    fn take(
-        &mut self,
-        mut object: cluster::Object,
-        config: &mut Config,
-        versions: &mut Versions,
-    ) -> Result<bool, StoreError> {
-        let cluster::Key { kind, name } = object.key.take().ok_or_else(|| invalid("no key"))?;
-        let version = read(object.version.take())?;
-        let new = (&version, object.value.is_none());
-        match kind.as_str() {
-            CLUSTER => {
-                let old = self.cluster.as_ref().map(|(version, _)| (version, false));
-                if !supersedes(CLUSTER, new, old) {
-                    return Ok(false);
-                }
-                let public: Public = parse(&object)?.ok_or_else(|| invalid("no cluster"))?;
-                let mut secret = |field: &str| {
-                    let found = object.secrets.remove(field);
-                    found.ok_or_else(|| invalid(format!("no {field}")))
-                };
-                let shared = Cluster {
-                    ca_certificate: public.ca_certificate,
-                    ca_key: secret("ca_key")?,
-                    api_token: secret("api_token")?,
-                };
-                self.cluster = Some((version, shared));
-                Ok(true)
-            }
-            NODES => take_entry(&mut self.nodes, NODES, name, &object, version),
-            JOIN_TOKENS => take_entry(&mut self.join_tokens, JOIN_TOKENS, name, &object, version),
-            Settings::PATH => take_object::<Settings>(name, object, version, config, versions),
-            Target::PATH => take_object::<Target>(name, object, version, config, versions),
-            SubscriptionList::PATH => {
-                take_object::<SubscriptionList>(name, object, version, config, versions)
-            }
-            Output::PATH => take_object::<Output>(name, object, version, config, versions),
-            _ => Err(invalid(format!("unknown kind {kind:?}"))),
-        }
+/// Applies one object to a state being built, if it is newer. Changes nothing
+/// when it fails.
+fn take(state: &mut State, mut object: cluster::Object) -> Result<bool, StoreError> {
+    let cluster::Key { kind, name } = object.key.take().ok_or_else(|| invalid("no key"))?;
+    let kind = [
+        CLUSTER,
+        NODES,
+        JOIN_TOKENS,
+        Settings::PATH,
+        Target::PATH,
+        SubscriptionList::PATH,
+        Output::PATH,
+    ]
+    .into_iter()
+    .find(|known| *known == kind)
+    .ok_or_else(|| invalid(format!("unknown kind {kind:?}")))?;
+    let version = read(object.version.take())?;
+    let slot = (kind, name);
+    let old = state.versions.get(&slot);
+    // Only nodes care about removals: theirs are final.
+    let removed = kind == NODES && old.is_some() && !state.nodes.contains_key(&slot.1);
+    let new = (&version, object.value.is_none());
+    if !supersedes(kind, new, old.map(|old| (old, removed))) {
+        return Ok(false);
     }
+    let name = slot.1.clone();
+    match kind {
+        CLUSTER => {
+            let public: Public = parse(&object)?.ok_or_else(|| invalid("no cluster"))?;
+            let mut secret = |field: &str| {
+                let found = object.secrets.remove(field);
+                found.ok_or_else(|| invalid(format!("no {field}")))
+            };
+            state.cluster = Some(Cluster {
+                ca_certificate: public.ca_certificate,
+                ca_key: secret("ca_key")?,
+                api_token: secret("api_token")?,
+            });
+        }
+        NODES => put(&mut state.nodes, name, parse(&object)?),
+        JOIN_TOKENS => put(&mut state.join_tokens, name, parse(&object)?),
+        Settings::PATH => take_object::<Settings>(name, object, &mut state.config)?,
+        Target::PATH => take_object::<Target>(name, object, &mut state.config)?,
+        SubscriptionList::PATH => {
+            take_object::<SubscriptionList>(name, object, &mut state.config)?;
+        }
+        _ => take_object::<Output>(name, object, &mut state.config)?,
+    }
+    state.versions.insert(slot, version);
+    Ok(true)
 }
 
 fn json(value: &impl Serialize) -> Result<String, StoreError> {
     serde_json::to_string(value).map_err(invalid)
-}
-
-fn present<T: Serialize>(
-    entries: &BTreeMap<String, Versioned<T>>,
-    name: &str,
-) -> Result<Option<String>, StoreError> {
-    let value = entries.get(name).and_then(|entry| entry.value.as_ref());
-    value.map(json).transpose()
 }
 
 fn parse<T: DeserializeOwned>(object: &cluster::Object) -> Result<Option<T>, StoreError> {
@@ -358,56 +354,62 @@ fn parse<T: DeserializeOwned>(object: &cluster::Object) -> Result<Option<T>, Sto
     value.map(serde_json::from_str).transpose().map_err(invalid)
 }
 
-fn take_entry<T: DeserializeOwned>(
-    entries: &mut BTreeMap<String, Versioned<T>>,
-    kind: &str,
-    name: String,
-    object: &cluster::Object,
-    version: Version,
-) -> Result<bool, StoreError> {
-    let old = entries.get(&name);
-    let old = old.map(|entry| (&entry.version, entry.value.is_none()));
-    if !supersedes(kind, (&version, object.value.is_none()), old) {
-        return Ok(false);
-    }
-    let value = parse(object)?;
-    entries.insert(name, Versioned { version, value });
-    Ok(true)
+/// Sets or removes an entry.
+fn put<T>(entries: &mut BTreeMap<String, T>, name: String, value: Option<T>) {
+    match value {
+        Some(value) => entries.insert(name, value),
+        None => entries.remove(&name),
+    };
 }
 
 fn take_object<T: Object>(
     name: String,
     mut object: cluster::Object,
-    version: Version,
-    config: &mut Config,
-    versions: &mut Versions,
-) -> Result<bool, StoreError> {
+    config: &mut Arc<Config>,
+) -> Result<(), StoreError> {
     if !is_valid_name(&name) {
         return Err(StoreError::InvalidName(name));
     }
-    let slot = (T::PATH, name.clone());
-    if versions.get(&slot).is_some_and(|old| *old >= version) {
-        return Ok(false);
-    }
-    versions.insert(slot, version);
-    let Some(mut value) = parse::<T>(&object)? else {
-        T::all_mut(config).remove(&name);
-        return Ok(true);
-    };
-    if let Some(settings) = value.settings_mut() {
+    let mut value = parse::<T>(&object)?;
+    if let Some(settings) = value.as_mut().and_then(T::settings_mut) {
         for (field, secret) in settings.secrets_mut() {
             let clear = object.secrets.remove(field);
             *secret = Secret::new(clear.ok_or_else(|| invalid(format!("no {field}")))?);
         }
     }
-    T::all_mut(config).insert(name, value);
-    Ok(true)
+    put(T::all_mut(Arc::make_mut(config)), name, value);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::TempDir;
+
+    #[test]
+    fn an_unreadable_object_does_not_hold_the_others_back() {
+        let mut source = Replica::new("a");
+        source.add_output("one");
+        source.add_output("strange");
+        source.add_output("two");
+        let mut objects = source.store.export().expect("export");
+        for object in &mut objects {
+            if object.key.as_ref().is_some_and(|k| k.name == "strange") {
+                object.value = Some("\"of a later version\"".to_owned());
+            }
+        }
+
+        let mut replica = Replica::empty("b");
+        replica.store.merge(objects).expect("merge");
+
+        let outputs: Vec<_> = replica.store.config().outputs.keys().collect();
+        assert_eq!(outputs, ["one", "two"]);
+        let (_, wanted) = replica
+            .store
+            .difference(source.store.versions())
+            .expect("difference");
+        assert_eq!(wanted, [key(Output::PATH, "strange")]);
+    }
 
     struct Replica {
         _directory: TempDir,

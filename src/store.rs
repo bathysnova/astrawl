@@ -1,14 +1,14 @@
 //! Keeps the configuration on disk, in a data directory.
 //!
 //! `config.json` holds every object with a version, and a tombstone for the
-//! removed ones, which replication will need. Secrets are encrypted with the
-//! key of the node. The file is not meant to be edited by hand.
+//! removed ones, which replication needs. Secrets are encrypted with the key of
+//! the node. The file is not meant to be edited by hand.
 
 mod crypto;
 mod members;
 mod wire;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -26,7 +26,6 @@ use crate::identity::Cluster;
 use crate::time::now_millis;
 use crypto::Key;
 pub use members::Member;
-use members::{JoinTokens, Nodes};
 
 /// Version of the layout of `config.json`.
 const FORMAT: u32 = 4;
@@ -34,6 +33,8 @@ const FORMAT: u32 = 4;
 const CONFIG_FILE: &str = "config.json";
 const KEY_FILE: &str = "key";
 const LOCK_FILE: &str = "lock";
+/// Left by a node removed from its cluster.
+const REMOVED_FILE: &str = "removed";
 /// Where the secrets of [`Store::seal`] are considered to be.
 const FILE_PLACE: &str = "file";
 
@@ -66,8 +67,57 @@ struct Versioned<T> {
 
 type Objects<T> = BTreeMap<Name, Versioned<T>>;
 
-/// Versions by kind, as [`Object::PATH`], then name. Removed objects keep one.
+/// Versions by kind, then name. Removed objects keep one.
 type Versions = BTreeMap<(&'static str, Name), Version>;
+
+/// Kinds of replicated objects which are not part of the configuration; those of
+/// the configuration are named [`Object::PATH`].
+const CLUSTER: &str = "cluster";
+const NODES: &str = "nodes";
+const JOIN_TOKENS: &str = "join-tokens";
+
+/// Everything which is saved and replicated, replaced as a whole.
+#[derive(Clone, Default)]
+struct State {
+    /// Shared with readers. Secrets are in clear.
+    config: Arc<Config>,
+    /// What the nodes share which is not configuration.
+    cluster: Option<Cluster>,
+    /// Members by node identifier.
+    nodes: BTreeMap<String, Member>,
+    /// Expiry, in milliseconds since the Unix epoch, by hexadecimal hash of the
+    /// secret of the token.
+    join_tokens: BTreeMap<String, u64>,
+    /// Of every object of every kind: one without a value was removed.
+    versions: Versions,
+}
+
+/// The objects of a kind as saved, removed ones included.
+fn saved<T: Clone>(values: &BTreeMap<String, T>, kind: &str, versions: &Versions) -> Objects<T> {
+    let of_kind = versions.iter().filter(|((k, _), _)| *k == kind);
+    of_kind
+        .map(|((_, name), version)| {
+            let version = version.clone();
+            let value = values.get(name).cloned();
+            (name.clone(), Versioned { version, value })
+        })
+        .collect()
+}
+
+/// The reverse of [`saved`].
+fn loaded<T>(
+    objects: Objects<T>,
+    kind: &'static str,
+    versions: &mut Versions,
+) -> BTreeMap<String, T> {
+    let present = objects
+        .into_iter()
+        .filter_map(|(name, Versioned { version, value })| {
+            versions.insert((kind, name.clone()), version);
+            Some((name, value?))
+        });
+    present.collect()
+}
 
 /// [`Cluster`] as saved.
 #[derive(Serialize, Deserialize)]
@@ -89,48 +139,52 @@ struct Document {
     subscription_lists: Objects<SubscriptionList>,
     outputs: Objects<Output>,
     #[serde(default)]
-    nodes: Nodes,
+    nodes: Objects<Member>,
     #[serde(default)]
-    join_tokens: JoinTokens,
+    join_tokens: Objects<u64>,
 }
 
 impl Document {
-    fn new(config: &Config, versions: &Versions) -> Self {
-        fn saved<T: Object>(config: &Config, versions: &Versions) -> Objects<T> {
-            let of_kind = versions.iter().filter(|((kind, _), _)| *kind == T::PATH);
-            of_kind
-                .map(|((_, name), version)| {
-                    let version = version.clone();
-                    let value = T::all(config).get(name).cloned();
-                    (name.clone(), Versioned { version, value })
-                })
-                .collect()
-        }
+    /// `cluster` is given sealed, and `config` too.
+    fn new(config: &Config, cluster: Option<SavedCluster>, state: &State) -> Self {
+        let versions = &state.versions;
+        let version = versions.get(&(CLUSTER, String::new()));
         Self {
             format: FORMAT,
-            cluster: None,
-            templates: saved(config, versions),
-            targets: saved(config, versions),
-            subscription_lists: saved(config, versions),
-            outputs: saved(config, versions),
-            nodes: Nodes::new(),
-            join_tokens: JoinTokens::new(),
+            cluster: version.cloned().map(|version| Versioned {
+                version,
+                value: cluster,
+            }),
+            templates: saved(&config.templates, Settings::PATH, versions),
+            targets: saved(&config.targets, Target::PATH, versions),
+            subscription_lists: saved(&config.subscription_lists, SubscriptionList::PATH, versions),
+            outputs: saved(&config.outputs, Output::PATH, versions),
+            nodes: saved(&state.nodes, NODES, versions),
+            join_tokens: saved(&state.join_tokens, JOIN_TOKENS, versions),
         }
     }
 
-    fn load(self) -> (Config, Versions) {
-        fn load<T: Object>(saved: Objects<T>, (config, versions): &mut (Config, Versions)) {
-            for (name, Versioned { version, value }) in saved {
-                versions.insert((T::PATH, name.clone()), version);
-                T::all_mut(config).extend(value.map(|value| (name, value)));
-            }
-        }
-        let mut loaded = Default::default();
-        load(self.templates, &mut loaded);
-        load(self.targets, &mut loaded);
-        load(self.subscription_lists, &mut loaded);
-        load(self.outputs, &mut loaded);
-        loaded
+    /// The state, its secrets still sealed, and the cluster apart.
+    fn load(self) -> (State, Config, Option<SavedCluster>) {
+        let mut versions = Versions::new();
+        let cluster = self.cluster.and_then(|Versioned { version, value }| {
+            versions.insert((CLUSTER, String::new()), version);
+            value
+        });
+        let v = &mut versions;
+        let config = Config {
+            templates: loaded(self.templates, Settings::PATH, v),
+            targets: loaded(self.targets, Target::PATH, v),
+            subscription_lists: loaded(self.subscription_lists, SubscriptionList::PATH, v),
+            outputs: loaded(self.outputs, Output::PATH, v),
+        };
+        let state = State {
+            nodes: loaded(self.nodes, NODES, v),
+            join_tokens: loaded(self.join_tokens, JOIN_TOKENS, v),
+            versions,
+            ..State::default()
+        };
+        (state, config, cluster)
     }
 }
 
@@ -181,7 +235,11 @@ pub enum StoreError {
     /// A file does not hold what it should.
     Corrupted(PathBuf, String),
     /// Written by a version of Astrawl using another layout.
-    UnsupportedFormat(u32),
+    UnsupportedFormat(PathBuf, u32),
+    /// A removed node cannot be written again.
+    RemovedNode,
+    /// The configuration belongs to a cluster, but who this node is was lost.
+    LostIdentity(PathBuf),
     /// There is a configuration, but its key is not there.
     MissingKey(PathBuf),
     /// A secret cannot be decrypted: this is not the key which sealed it.
@@ -202,7 +260,18 @@ impl fmt::Display for StoreError {
             Self::Io(path, error) => write!(f, "{}: {error}", path.display()),
             Self::Locked(path) => write!(f, "{} is used by another process", path.display()),
             Self::Corrupted(path, reason) => write!(f, "{}: {reason}", path.display()),
-            Self::UnsupportedFormat(format) => write!(f, "unsupported format {format}"),
+            Self::UnsupportedFormat(path, format) => write!(
+                f,
+                "{}: format {format} is not one this version reads: recreate the data directory",
+                path.display()
+            ),
+            Self::LostIdentity(path) => write!(
+                f,
+                "{} is missing, and with it who this node is: restore it, \
+                 or empty the data directory and join again",
+                path.display()
+            ),
+            Self::RemovedNode => f.write_str("this node was removed from the cluster"),
             Self::MissingKey(path) => write!(f, "the key {} is missing", path.display()),
             Self::WrongKey => f.write_str("the key does not open the secrets"),
             Self::Encryption => f.write_str("cannot encrypt"),
@@ -235,17 +304,13 @@ impl Error for StoreError {}
 pub struct Store {
     directory: PathBuf,
     key: Key,
-    /// Shared with readers, and replaced at each change. Secrets are in clear.
-    config: Arc<Config>,
-    /// What is wrong with `config`.
+    state: State,
+    /// What is wrong with the configuration.
     problems: Vec<Problem>,
-    versions: Versions,
-    /// Not part of the configuration: it has its own rules. With its version.
-    cluster: Option<(Version, Cluster)>,
     /// Stamped on what is written here.
     node_id: String,
-    nodes: Nodes,
-    join_tokens: JoinTokens,
+    /// Objects of other nodes already reported as unreadable.
+    skipped: BTreeSet<String>,
     /// Locked as long as it is open.
     _lock: File,
 }
@@ -284,55 +349,37 @@ impl Store {
             None => return Err(StoreError::MissingKey(key_path)),
         };
         warn_if_exposed(&key_path);
-        let mut saved = saved;
-        let cluster = saved.as_mut().and_then(|document| document.cluster.take());
-        let cluster = cluster
-            .and_then(|Versioned { version, value }| value.map(|value| (version, value)))
-            .map(|(version, saved)| {
-                let open = |field: &str, secret: &Secret| {
-                    let place = format!("cluster/{field}");
-                    let Some(sealed) = secret.sealed() else {
-                        let reason =
-                            format!("{place} is in clear: this file is not edited by hand");
-                        return Err(StoreError::Corrupted(config_path.clone(), reason));
-                    };
-                    key.open(&place, sealed)
-                };
-                let cluster = Cluster {
-                    ca_key: open("ca_key", &saved.ca_key)?,
-                    api_token: open("api_token", &saved.api_token)?,
-                    ca_certificate: saved.ca_certificate,
-                };
-                Ok::<_, StoreError>((version, cluster))
-            })
-            .transpose()?;
-        let (nodes, join_tokens) = saved
-            .as_mut()
-            .map(|document| {
-                let nodes = std::mem::take(&mut document.nodes);
-                (nodes, std::mem::take(&mut document.join_tokens))
-            })
-            .unwrap_or_default();
-        let (mut config, versions) = saved.map(Document::load).unwrap_or_default();
-        each_secret(&mut config, |place, secret| {
+        let (mut state, mut config, cluster) = saved.map(Document::load).unwrap_or_default();
+        let clear = |place: &str, secret: &Secret| {
             let Some(sealed) = secret.sealed() else {
                 let reason = format!("{place} is in clear: this file is not edited by hand");
                 return Err(StoreError::Corrupted(config_path.clone(), reason));
             };
-            *secret = Secret::new(key.open(place, sealed)?);
+            key.open(place, sealed)
+        };
+        state.cluster = cluster
+            .map(|saved| {
+                Ok::<_, StoreError>(Cluster {
+                    ca_key: clear("cluster/ca_key", &saved.ca_key)?,
+                    api_token: clear("cluster/api_token", &saved.api_token)?,
+                    ca_certificate: saved.ca_certificate,
+                })
+            })
+            .transpose()?;
+        each_secret(&mut config, |place, secret| {
+            *secret = Secret::new(clear(place, secret)?);
             Ok(())
         })?;
+        let problems = config.problems();
+        state.config = Arc::new(config);
 
         Ok(Self {
             directory: directory.to_owned(),
             key,
-            problems: config.problems(),
-            config: Arc::new(config),
-            versions,
-            cluster,
+            state,
+            problems,
             node_id: String::new(),
-            nodes,
-            join_tokens,
+            skipped: BTreeSet::new(),
             _lock: lock,
         })
     }
@@ -342,23 +389,37 @@ impl Store {
         directory.join(CONFIG_FILE).exists()
     }
 
+    /// Records that this node was removed from its cluster.
+    pub(crate) fn mark_removed(&self) -> Result<(), StoreError> {
+        self.write_file(REMOVED_FILE, "removed from the cluster\n")
+    }
+
+    /// Whether the node of this data directory was removed from its cluster.
+    pub fn was_removed(directory: &Path) -> bool {
+        directory.join(REMOVED_FILE).exists()
+    }
+
     /// Writes the configuration, even empty, if the directory has none yet, and
     /// creates the CA and token of the cluster if it has none.
     pub fn initialize(&mut self) -> Result<(), StoreError> {
-        if self.cluster.is_some() {
+        if self.state.cluster.is_some() {
             return Ok(());
         }
-        self.cluster = Some((self.next_version(), Cluster::generate()?));
-        let saved = self.save(&self.config, &self.versions);
-        if saved.is_err() {
-            self.cluster = None;
-        }
-        saved
+        let mut next = self.state.clone();
+        next.cluster = Some(Cluster::generate()?);
+        let version = self.next_version();
+        next.versions.insert((CLUSTER, String::new()), version);
+        self.commit(next)
     }
 
     /// Names the node writing from now on.
     pub(crate) fn set_node_id(&mut self, id: &str) {
         self.node_id = id.to_owned();
+    }
+
+    /// The identifier of this node, once named.
+    pub(crate) fn node_id(&self) -> &str {
+        &self.node_id
     }
 
     /// Later than any version known here.
@@ -371,21 +432,21 @@ impl Store {
 
     /// Replaces the token of the API, on this node and, once replicated, on all.
     pub(crate) fn rotate_api_token(&mut self) -> Result<(), StoreError> {
-        let version = self.next_version();
-        let Some(before) = self.cluster.clone() else {
+        let mut next = self.state.clone();
+        let Some(shared) = &mut next.cluster else {
             return Ok(());
         };
-        let mut shared = before.1.clone();
         shared.api_token = Cluster::new_api_token()?;
-        self.cluster = Some((version, shared));
-        self.save(&self.config, &self.versions)
-            .inspect_err(|_| self.cluster = Some(before))?;
-        self.write_token()
+        let version = self.next_version();
+        next.versions.insert((CLUSTER, String::new()), version);
+        self.commit(next)?;
+        self.refresh_token();
+        Ok(())
     }
 
     /// What the nodes of the cluster share, once initialized.
     pub(crate) fn cluster(&self) -> Option<&Cluster> {
-        self.cluster.as_ref().map(|(_, cluster)| cluster)
+        self.state.cluster.as_ref()
     }
 
     /// Reads a file of the data directory, if it exists.
@@ -411,18 +472,19 @@ impl Store {
 
     /// The current configuration.
     pub fn config(&self) -> &Config {
-        &self.config
+        &self.state.config
     }
 
     /// Same as [`Store::config`], kept as it is whatever changes later.
     pub fn snapshot(&self) -> Arc<Config> {
-        self.config.clone()
+        self.state.config.clone()
     }
 
     /// The version of an object, which every change of it increases.
     pub fn version<T: Object>(&self, name: &str) -> Option<Version> {
-        T::all(&self.config).get(name)?;
-        self.versions.get(&(T::PATH, name.to_owned())).cloned()
+        T::all(self.config()).get(name)?;
+        let slot = (T::PATH, name.to_owned());
+        self.state.versions.get(&slot).cloned()
     }
 
     /// Applies a change and saves it, entirely or not at all.
@@ -443,7 +505,7 @@ impl Store {
         &mut self,
         change: impl FnOnce(&Self, &mut Config) -> Result<(), E>,
     ) -> Result<(), E> {
-        let mut config = Config::clone(&self.config);
+        let mut config = Config::clone(self.config());
         change(self, &mut config)?;
         Ok(self.replace(config)?)
     }
@@ -457,12 +519,13 @@ impl Store {
             outputs: _,
         } = &config;
         let version = &self.next_version();
-        let mut versions = self.versions.clone();
-        mark::<Settings>(&self.config, &config, version, &mut versions)?;
-        mark::<Target>(&self.config, &config, version, &mut versions)?;
-        mark::<SubscriptionList>(&self.config, &config, version, &mut versions)?;
-        mark::<Output>(&self.config, &config, version, &mut versions)?;
-        if versions == self.versions {
+        let old = self.config();
+        let mut versions = self.state.versions.clone();
+        mark::<Settings>(old, &config, version, &mut versions)?;
+        mark::<Target>(old, &config, version, &mut versions)?;
+        mark::<SubscriptionList>(old, &config, version, &mut versions)?;
+        mark::<Output>(old, &config, version, &mut versions)?;
+        if versions == self.state.versions {
             return Ok(());
         }
         let targets = config.targets.values().map(|target| &target.settings);
@@ -476,42 +539,45 @@ impl Store {
         if !introduced.is_empty() {
             return Err(StoreError::Invalid(introduced));
         }
-        self.save(&config, &versions)?;
-        self.versions = versions;
-        self.config = Arc::new(config);
-        self.problems = problems;
+        self.commit(State {
+            config: Arc::new(config),
+            versions,
+            ..self.state.clone()
+        })
+    }
+
+    /// Saves a state, then makes it the current one: a failure changes nothing.
+    fn commit(&mut self, next: State) -> Result<(), StoreError> {
+        self.save(&next)?;
+        if !Arc::ptr_eq(&next.config, &self.state.config) {
+            self.problems = next.config.problems();
+        }
+        self.state = next;
         Ok(())
     }
 
     /// Replaces `config.json` atomically: a crash leaves the old or the new one.
-    fn save(&self, config: &Config, versions: &Versions) -> Result<(), StoreError> {
-        let mut sealed = config.clone();
+    fn save(&self, state: &State) -> Result<(), StoreError> {
+        let mut sealed = Config::clone(&state.config);
         each_secret(&mut sealed, |place, secret| {
             if let Some(clear) = secret.expose() {
                 *secret = Secret::from_sealed(self.key.seal(place, clear)?);
             }
             Ok(())
         })?;
-        let path = self.directory.join(CONFIG_FILE);
-        let mut document = Document::new(&sealed, versions);
-        if let Some((version, cluster)) = &self.cluster {
-            let version = version.clone();
-            let seal = |field: &str, clear: &str| {
-                let sealed = self.key.seal(&format!("cluster/{field}"), clear)?;
-                Ok::<_, StoreError>(Secret::from_sealed(sealed))
-            };
-            let value = SavedCluster {
+        let seal = |place: &str, clear: &str| {
+            let sealed = self.key.seal(place, clear)?;
+            Ok::<_, StoreError>(Secret::from_sealed(sealed))
+        };
+        let cluster = state.cluster.as_ref().map(|cluster| {
+            Ok::<_, StoreError>(SavedCluster {
                 ca_certificate: cluster.ca_certificate.clone(),
-                ca_key: seal("ca_key", &cluster.ca_key)?,
-                api_token: seal("api_token", &cluster.api_token)?,
-            };
-            document.cluster = Some(Versioned {
-                version,
-                value: Some(value),
-            });
-        }
-        document.nodes = self.nodes.clone();
-        document.join_tokens = self.join_tokens.clone();
+                ca_key: seal("cluster/ca_key", &cluster.ca_key)?,
+                api_token: seal("cluster/api_token", &cluster.api_token)?,
+            })
+        });
+        let path = self.directory.join(CONFIG_FILE);
+        let document = Document::new(&sealed, cluster.transpose()?, state);
         let bytes = serde_json::to_vec_pretty(&document)
             .map_err(|e| StoreError::Corrupted(path.clone(), e.to_string()))?;
         write_atomically(&path, &bytes).map_err(|e| StoreError::Io(path, e))
@@ -527,7 +593,10 @@ fn parse(path: &Path, bytes: &[u8]) -> Result<Document, StoreError> {
     // Checked first: another layout would only give a confusing error.
     let header: Header = serde_json::from_slice(bytes).map_err(corrupted)?;
     if header.format != FORMAT {
-        return Err(StoreError::UnsupportedFormat(header.format));
+        return Err(StoreError::UnsupportedFormat(
+            path.to_owned(),
+            header.format,
+        ));
     }
     serde_json::from_slice(bytes).map_err(corrupted)
 }

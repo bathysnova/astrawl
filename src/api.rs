@@ -5,6 +5,11 @@
 //! `/v1/targets/<name>/resolved` shows what a target does once its templates
 //! are applied, and `/v1/status` how the collections go.
 //!
+//! `/v1/nodes` lists the nodes of the cluster and removes them,
+//! `/v1/join-tokens` manages the tokens to join it, and `/v1/api-token` replaces
+//! the token of this API. A change which some nodes did not confirm says so in
+//! `missing`: they receive it later.
+//!
 //! Secrets are never returned: they read `{"sealed": ""}`, which keeps the
 //! stored one when sent back. The token is that of an administrator: it can
 //! point a target anywhere, which then receives its password.
@@ -33,7 +38,6 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tokio::task::JoinError;
 use tokio::time::sleep;
 
 use crate::cluster::Missing;
@@ -150,25 +154,23 @@ async fn write<T: Object>(
 ) -> Result<Json<Value>, ApiError> {
     let Json(mut object) =
         body.map_err(|rejection| ApiError(StatusCode::BAD_REQUEST, rejection.body_text()))?;
-    let writer = node.clone();
-    let (before, targets) = blocking(move || {
-        let mut before = 0;
-        let targets = writer.update(|store, config| {
-            before = store.clock();
-            check_version(&headers, store.version::<T>(&name))?;
-            let objects = T::all_mut(config);
-            let old = objects.get_mut(&name).and_then(Object::settings_mut);
-            if let (Some(new), Some(old)) = (object.settings_mut(), old) {
-                new.restore_secrets(old);
-            }
-            objects.insert(name, object);
-            Ok::<_, ApiError>(())
-        })?;
-        Ok((before, targets))
-    })
-    .await?;
+    let (targets, missing) = node
+        .write(move |store| {
+            let before = store.snapshot();
+            store.try_update(|store, config| {
+                check_version(&headers, store.version::<T>(&name))?;
+                let objects = T::all_mut(config);
+                let old = objects.get_mut(&name).and_then(Object::settings_mut);
+                if let (Some(new), Some(old)) = (object.settings_mut(), old) {
+                    new.restore_secrets(old);
+                }
+                objects.insert(name, object);
+                Ok::<_, ApiError>(())
+            })?;
+            Ok::<_, ApiError>(before.targets_changed(store.config()))
+        })
+        .await?;
     let mut answer = json!({ "targets": targets });
-    let missing = node.replicate(before).await;
     if !missing.is_empty() {
         answer["missing"] = json!(missing);
     }
@@ -180,26 +182,23 @@ async fn delete<T: Object>(
     Path(name): Path<Name>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let writer = node.clone();
-    let before = blocking(move || {
-        let mut before = 0;
-        writer.update(|store, config| {
-            before = store.clock();
-            check_version(&headers, store.version::<T>(&name))?;
-            if !T::all(config).contains_key(&name) {
-                return Err(ApiError::not_found("no such object"));
-            }
-            let users = T::users(config, &name);
-            if !users.is_empty() {
-                return Err(in_use(T::LABEL, &name, &users));
-            }
-            T::all_mut(config).remove(&name);
-            Ok(())
-        })?;
-        Ok(before)
-    })
-    .await?;
-    Ok(confirmed(node.replicate(before).await))
+    let ((), missing) = node
+        .write(move |store| {
+            store.try_update(|store, config| {
+                check_version(&headers, store.version::<T>(&name))?;
+                if !T::all(config).contains_key(&name) {
+                    return Err(ApiError::not_found("no such object"));
+                }
+                let users = T::users(config, &name);
+                if !users.is_empty() {
+                    return Err(in_use(T::LABEL, &name, &users));
+                }
+                T::all_mut(config).remove(&name);
+                Ok(())
+            })
+        })
+        .await?;
+    Ok(confirmed(missing))
 }
 
 /// The answer to a change which returns nothing: empty, unless some nodes did
@@ -242,14 +241,6 @@ fn check_version(headers: &HeaderMap, version: Option<Version>) -> Result<(), Ap
         return Err(ApiError(StatusCode::PRECONDITION_FAILED, message.into()));
     }
     Ok(())
-}
-
-/// Runs a change away from the threads serving requests, as it writes to disk.
-async fn blocking<T: Send + 'static>(
-    change: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
-) -> Result<T, ApiError> {
-    let failed = |e: JoinError| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    tokio::task::spawn_blocking(change).await.map_err(failed)?
 }
 
 async fn status(State(node): State<Arc<Node>>) -> Response {

@@ -38,7 +38,7 @@ message Object {
 
 message JoinRequest {
   bytes secret = 1;
-  bytes node_id = 2;
+  string node_id = 2;
   string name = 3;
   // Where other nodes reach this one, as host:port.
   string address = 4;

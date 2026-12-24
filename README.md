@@ -2,9 +2,10 @@
 
 A clustered gNMI collector written in Rust.
 
-> **Status: alpha, under construction.** A single node collects from its targets
-> and is configured through its REST API or the command line. The cluster does not
-> exist yet.
+> **Status: alpha, under construction.** Nodes collect from targets, are
+> configured through their REST API or the command line, and can form a cluster
+> which shares its configuration. Targets are not yet split between nodes: **each
+> node collects all of them**.
 
 ## Goals
 

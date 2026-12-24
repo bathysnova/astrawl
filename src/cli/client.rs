@@ -164,7 +164,7 @@ fn accept(Answer { status, body, .. }: Answer) -> Result<Value, BoxError> {
             let (node, reason) = (&missing["node"], &missing["reason"]);
             let (node, reason) = (node.as_str(), reason.as_str());
             eprintln!(
-                "warning: not confirmed by {} ({}): it gets it once back",
+                "warning: saved, but {} has not confirmed it ({}): it receives it once back",
                 node.unwrap_or("a node"),
                 reason.unwrap_or("no reason given")
             );

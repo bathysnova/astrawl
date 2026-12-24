@@ -23,6 +23,15 @@ pub(crate) struct NodeCommand {
 enum NodeAction {
     /// List the nodes of the cluster
     List,
+    /// Remove a node for good, as one which is lost. It can only join again with
+    /// an empty data directory
+    Remove {
+        /// Its name or identifier, as listed
+        node: String,
+        /// Even though it still answers
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -53,17 +62,33 @@ enum JoinTokenAction {
 
 pub(crate) async fn node(command: NodeCommand) -> Result<(), BoxError> {
     let api = Node::new(&command.api)?;
-    let NodeAction::List = command.action;
+    if let NodeAction::Remove { node, force } = command.action {
+        let force = if force { "?force=true" } else { "" };
+        if !api.delete(&format!("/v1/nodes/{node}{force}")).await? {
+            return Err(format!("no node {node}").into());
+        }
+        let text = if command.api.json {
+            render::json(&json!({ "removed": node }))
+        } else {
+            format!(
+                "node {node} removed, and every join token revoked\n\
+                 it may still know secrets: replace the API token (api-token rotate), \
+                 and the passwords of your devices if it is not trusted\n"
+            )
+        };
+        return Ok(render::print(&text)?);
+    }
     let nodes = api.get("/v1/nodes").await?;
     let text = if command.api.json {
         render::json(&nodes)
     } else {
-        let rows: Vec<_> = entries(&nodes)
-            .map(|(name, node)| {
+        let mut rows: Vec<_> = entries(&nodes)
+            .map(|(id, node)| {
                 let text = |field: &str| node[field].as_str().unwrap_or("-").to_owned();
-                vec![name.clone(), text("id"), text("address"), text("software")]
+                vec![text("name"), id.clone(), text("address"), text("software")]
             })
             .collect();
+        rows.sort();
         render::table(&["NAME", "ID", "ADDRESS", "VERSION"], &rows)
     };
     Ok(render::print(&text)?)
@@ -102,7 +127,11 @@ pub(crate) async fn join_token(command: JoinTokenCommand) -> Result<(), BoxError
             if !api.delete(&format!("/v1/join-tokens/{id}")).await? {
                 return Err(format!("no join token {id}").into());
             }
-            format!("join token {id} revoked\n")
+            if command.api.json {
+                render::json(&json!({ "revoked": id }))
+            } else {
+                format!("join token {id} revoked\n")
+            }
         }
     };
     Ok(render::print(&text)?)
@@ -126,8 +155,12 @@ pub(crate) async fn api_token(command: ApiTokenCommand) -> Result<(), BoxError> 
     let api = Node::new(&command.api)?;
     let ApiTokenAction::Rotate = command.action;
     api.post("/v1/api-token", &json!({})).await?;
-    let text = "API token replaced: the `token` file of each node holds the new one\n";
-    Ok(render::print(text)?)
+    let text = if command.api.json {
+        render::json(&json!({ "rotated": true }))
+    } else {
+        "API token replaced: the `token` file of each node holds the new one\n".to_owned()
+    };
+    Ok(render::print(&text)?)
 }
 
 fn entries(map: &Value) -> impl Iterator<Item = (&String, &Value)> {

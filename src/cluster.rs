@@ -11,7 +11,7 @@ mod server;
 mod tls;
 mod token;
 
-pub use join::{Joiner, join, register};
+pub use join::{Joiner, check_name, host_of, join, register};
 pub use peers::Missing;
 pub(crate) use peers::Peers;
 pub use server::serve;

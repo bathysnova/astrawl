@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use serde::Serialize;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::cluster::{Missing, Peers};
 use crate::collect::{Event, OnEvent, TargetNotification, Timing, describe};
@@ -58,6 +58,8 @@ pub struct Node {
     status: Arc<Mutex<Status>>,
     /// The other nodes, once this one serves them.
     peers: OnceLock<Arc<Peers>>,
+    /// Set once another node tells this one that it was removed.
+    removed: watch::Sender<bool>,
     /// Closes once the writing thread has written everything.
     written: Mutex<Option<oneshot::Receiver<()>>>,
 }
@@ -131,6 +133,7 @@ impl Node {
             }),
             status,
             peers: OnceLock::new(),
+            removed: watch::Sender::new(false),
             written: Mutex::new(Some(written)),
         });
         node.reconcile(&mut lock(&node.state));
@@ -152,32 +155,89 @@ impl Node {
         }
     }
 
-    /// Changes what is saved beside the configuration, such as the nodes of
-    /// the cluster: nothing is reconciled.
-    pub(crate) fn with_store<T>(&self, change: impl FnOnce(&mut Store) -> T) -> T {
-        change(&mut lock(&self.state).store)
-    }
-
     pub(crate) fn set_peers(&self, peers: Arc<Peers>) {
         // A node serves its peers once.
         let _ = self.peers.set(peers);
     }
 
-    /// Sends the others what was written here after `clock`, waiting for them a
+    pub(crate) fn peers(&self) -> Option<&Arc<Peers>> {
+        self.peers.get()
+    }
+
+    pub(crate) fn set_removed(&self) {
+        self.removed.send_replace(true);
+    }
+
+    /// Completes once this node learns that it was removed from the cluster.
+    pub async fn removed(&self) {
+        // The sender lives as long as the node: this cannot fail.
+        let _ = self.removed.subscribe().wait_for(|removed| *removed).await;
+    }
+
+    /// Writes to the store away from the threads serving requests, collects
+    /// accordingly, and sends the others what was written, waiting for them a
     /// moment. Returns those which did not confirm.
-    pub(crate) async fn replicate(&self, clock: u64) -> Vec<Missing> {
-        let Some(peers) = self.peers.get() else {
-            return Vec::new();
+    ///
+    /// Every write goes through here: one made otherwise would not be sent.
+    pub(crate) async fn write<T: Send + 'static, E: Send + 'static>(
+        self: &Arc<Self>,
+        change: impl FnOnce(&mut Store) -> Result<T, E> + Send + 'static,
+    ) -> Result<(T, Vec<Missing>), E> {
+        self.write_except(None, change).await
+    }
+
+    /// Same as [`Node::write`], not sending to the node of identifier `except`,
+    /// which gets it by other means.
+    pub(crate) async fn write_except<T: Send + 'static, E: Send + 'static>(
+        self: &Arc<Self>,
+        except: Option<String>,
+        change: impl FnOnce(&mut Store) -> Result<T, E> + Send + 'static,
+    ) -> Result<(T, Vec<Missing>), E> {
+        let node = self.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let mut state = lock(&node.state);
+            let (clock, config) = (state.store.clock(), state.store.snapshot());
+            let answer = change(&mut state.store)?;
+            if !Arc::ptr_eq(&config, &state.store.snapshot()) {
+                node.reconcile(&mut state);
+            }
+            Ok((answer, state.store.written_since(clock)))
+        });
+        let (answer, objects) = match written.await {
+            Ok(written) => written?,
+            // Nothing cancels this task: the change panicked.
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
         };
-        match self.read(|store| store.written_since(clock)) {
-            Ok(objects) if !objects.is_empty() => peers.push(objects).await,
-            Ok(_) => Vec::new(),
+        let missing = match objects {
+            Ok(objects) => self.send(objects, except.as_deref()).await,
             // The synchronisation will try again, and fail there too.
             Err(error) => {
                 eprintln!("cannot replicate: {error}");
                 Vec::new()
             }
+        };
+        Ok((answer, missing))
+    }
+
+    async fn send(&self, objects: Vec<Object>, except: Option<&str>) -> Vec<Missing> {
+        if objects.is_empty() {
+            return Vec::new();
         }
+        if let Some(peers) = self.peers.get() {
+            return peers.push(objects, except).await;
+        }
+        // Not to report success to a node which reaches none of the others.
+        self.read(|store| {
+            let others = store
+                .nodes()
+                .filter(|(id, _)| id.as_str() != store.node_id());
+            others
+                .map(|(_, member)| Missing {
+                    node: member.name.clone(),
+                    reason: "this node is not connected to the cluster".to_owned(),
+                })
+                .collect()
+        })
     }
 
     /// Takes what another node holds, saves it and collects accordingly.
@@ -285,6 +345,6 @@ fn update_collection(
 }
 
 /// Every change under these locks leaves a usable state, even after a panic.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

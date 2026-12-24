@@ -14,6 +14,7 @@ pub mod output;
 pub mod path;
 pub mod proto;
 pub mod reconcile;
+pub mod serve;
 pub mod store;
 #[cfg(test)]
 mod testing;

@@ -4,7 +4,7 @@ use tonic::{Code, Status};
 
 use super::LEVEL;
 use super::tls;
-use super::token::{JoinToken, hash, hex};
+use super::token::{JoinToken, hash};
 use crate::BoxError;
 use crate::config::is_valid_name;
 use crate::defaults;
@@ -40,21 +40,14 @@ pub(super) fn admit(store: &mut Store, request: &JoinRequest) -> Result<Vec<Obje
             skew / 1000
         )));
     }
-    if request.node_id.len() != 16 || !is_valid_name(&request.name) || request.address.is_empty() {
+    let id = &request.node_id;
+    let identified = id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !identified || !is_valid_name(&request.name) || host_of(&request.address).is_err() {
         return Err(Status::invalid_argument(
             "invalid node identifier, name or address",
         ));
     }
-    let id = hex(&request.node_id);
-    if store
-        .nodes()
-        .any(|(other, member)| *other != id && member.name == request.name)
-    {
-        return Err(Status::already_exists(format!(
-            "another node is named {}: use --node-name",
-            request.name
-        )));
-    }
+    check_name(store, id, &request.name).map_err(Status::already_exists)?;
     let failed = |e: StoreError| Status::internal(e.to_string());
     let member = Member {
         name: request.name.clone(),
@@ -62,8 +55,32 @@ pub(super) fn admit(store: &mut Store, request: &JoinRequest) -> Result<Vec<Obje
         software: request.software.clone(),
         level: request.max_level.min(LEVEL),
     };
-    store.set_node(&id, Some(member)).map_err(failed)?;
+    store.set_node(id, Some(member)).map_err(failed)?;
     store.export().map_err(failed)
+}
+
+/// Refuses the name of another node. A node keeps its own even if another took it
+/// while they were apart.
+pub fn check_name(store: &Store, id: &str, name: &str) -> Result<(), String> {
+    let own = store
+        .node(id)
+        .flatten()
+        .is_some_and(|node| node.name == name);
+    let mut others = store.nodes().filter(|(other, _)| *other != id);
+    if !own && others.any(|(_, member)| member.name == name) {
+        return Err(format!("another node is named {name}: use --node-name"));
+    }
+    Ok(())
+}
+
+/// The host of a `host:port`, without the brackets of an IPv6 address.
+pub fn host_of(address: &str) -> Result<&str, String> {
+    let host = address.rsplit_once(':').and_then(|(host, port)| {
+        port.parse::<u16>().ok()?;
+        Some(host.trim_start_matches('[').trim_end_matches(']'))
+    });
+    host.filter(|host| !host.is_empty())
+        .ok_or_else(|| format!("{address}: expected host:port"))
 }
 
 /// What a joining node says of itself.
@@ -77,11 +94,11 @@ pub struct Joiner {
 }
 
 /// Joins the cluster of `token`, saving everything it holds in `store`, which
-/// must have no configuration yet. Nothing is saved unless it succeeds, and
-/// trying again is safe.
+/// must have no configuration yet. None is saved unless it succeeds, and trying
+/// again is safe.
 ///
-/// `peer` replaces the addresses of the token. Each is tried until one answers;
-/// a refusal ends the attempts.
+/// `peer` replaces the addresses of the token. Each is tried until one accepts:
+/// a member may not have received the token yet.
 pub async fn join(
     store: &mut Store,
     token: &JoinToken,
@@ -94,14 +111,15 @@ pub async fn join(
 
 /// Records how this node is reached now, `address` being empty if it does not
 /// listen for others.
-pub fn register(store: &mut Store, identity: &Identity, address: &str) -> Result<(), StoreError> {
+pub fn register(store: &mut Store, identity: &Identity, address: &str) -> Result<(), BoxError> {
+    check_name(store, &identity.node_id, &identity.node_name)?;
     let member = Member {
         name: identity.node_name.clone(),
         address: address.to_owned(),
         software: env!("CARGO_PKG_VERSION").to_owned(),
         level: LEVEL,
     };
-    store.set_node(&identity.node_id, Some(member))
+    Ok(store.set_node(&identity.node_id, Some(member))?)
 }
 
 /// Asks a member to take this node in, and returns everything the cluster holds.
@@ -114,11 +132,8 @@ async fn ask(
         Some(peer) => vec![peer.to_owned()],
         None => token.addresses.clone(),
     };
-    let node_id = (0..joiner.node_id.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(joiner.node_id.get(at..at + 2).unwrap_or(""), 16))
-        .collect::<Result<Vec<_>, _>>()?;
     let mut unreachable = Vec::new();
+    let mut refused = None;
     for address in &addresses {
         let endpoint = tls::channel(address, token.fingerprint, None, None);
         let channel = match endpoint {
@@ -135,7 +150,7 @@ async fn ask(
         };
         let request = JoinRequest {
             secret: token.secret.to_vec(),
-            node_id: node_id.clone(),
+            node_id: joiner.node_id.clone(),
             name: joiner.name.clone(),
             address: joiner.address.clone(),
             min_level: LEVEL,
@@ -151,9 +166,17 @@ async fn ask(
                 unreachable.push(format!("{address}: {}", status.message()));
             }
             Err(status) => {
-                return Err(format!("{address} refused: {}", status.message()).into());
+                let refusal = format!("{address} refused: {}", status.message());
+                // Another member may know the token.
+                if status.code() != Code::PermissionDenied {
+                    return Err(refusal.into());
+                }
+                refused.get_or_insert(refusal);
             }
         }
+    }
+    if let Some(refused) = refused {
+        return Err(refused.into());
     }
     if unreachable.is_empty() {
         return Err("the token names no node: give one with --peer".into());
@@ -194,7 +217,7 @@ mod tests {
         fn request(&self) -> JoinRequest {
             JoinRequest {
                 secret: self.token.secret.to_vec(),
-                node_id: vec![1; 16],
+                node_id: "01".repeat(16),
                 name: "second".to_owned(),
                 address: "127.0.0.1:7444".to_owned(),
                 min_level: LEVEL,
@@ -263,9 +286,10 @@ mod tests {
     fn invalid_requests_are_refused() {
         let mut fixture = Fixture::new();
         for spoil in [
-            |request: &mut JoinRequest| request.node_id = vec![1; 4],
+            |request: &mut JoinRequest| request.node_id = "0101".to_owned(),
             |request: &mut JoinRequest| request.name = "a b".to_owned(),
             |request: &mut JoinRequest| request.address.clear(),
+            |request: &mut JoinRequest| request.address = "nohostport".to_owned(),
         ] {
             let mut request = fixture.request();
             spoil(&mut request);
@@ -278,7 +302,7 @@ mod tests {
         let mut fixture = Fixture::new();
         let mut request = fixture.request();
         admit(&mut fixture.store, &request).expect("admitted");
-        request.node_id = vec![2; 16];
+        request.node_id = "02".repeat(16);
 
         let refused = admit(&mut fixture.store, &request).expect_err("admitted");
 

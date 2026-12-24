@@ -242,7 +242,7 @@ fn another_format_is_refused() {
 
     let result = directory.try_open();
 
-    assert!(matches!(result, Err(StoreError::UnsupportedFormat(2))));
+    assert!(matches!(result, Err(StoreError::UnsupportedFormat(_, 2))));
 }
 
 #[test]

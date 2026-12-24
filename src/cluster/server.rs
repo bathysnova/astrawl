@@ -109,16 +109,15 @@ impl Interceptor for Known {
             .ok_or_else(|| Status::unauthenticated("a node certificate is required"))?;
         let id =
             certificate_node_id(certificate).map_err(|e| Status::unauthenticated(e.to_string()))?;
-        let found = self.node.read(|store| {
-            let known = store.node(&id)?;
-            Some(known.map(|member| member.name.clone()))
-        });
-        match found {
-            Some(Some(name)) => {
-                self.peers.heard(&id, &name);
+        match self
+            .node
+            .read(|store| store.node(&id).map(|node| node.is_some()))
+        {
+            Some(true) => {
+                self.peers.heard(&id);
                 Ok(request)
             }
-            Some(None) => Err(Status::permission_denied("this node was removed")),
+            Some(false) => Err(Status::permission_denied("this node was removed")),
             None => {
                 // It may have joined through another node a moment ago.
                 self.peers.wake.notify_one();
@@ -147,16 +146,14 @@ struct Door(Arc<Node>);
 #[tonic::async_trait]
 impl Joining for Door {
     async fn join(&self, request: Request<JoinRequest>) -> Result<Response<JoinResponse>, Status> {
-        let (node, request) = (self.0.clone(), request.into_inner());
-        let (before, objects) = blocking(move || {
-            node.with_store(|store| {
-                let before = store.clock();
-                Ok((before, admit(store, &request)?))
-            })
-        })
-        .await?;
-        // So that the others accept the newcomer when it calls them.
-        self.0.replicate(before).await;
+        let request = request.into_inner();
+        // Sent to the others too, so that they accept the newcomer when it calls
+        // them. Not to the newcomer: it listens once it has this answer.
+        let newcomer = Some(request.node_id.clone());
+        let admitted = self
+            .0
+            .write_except(newcomer, move |store| admit(store, &request));
+        let (objects, _) = admitted.await?;
         Ok(Response::new(JoinResponse { objects }))
     }
 }
@@ -242,6 +239,12 @@ mod tests {
         ClusterClient::new(channel).push(request).await.map(drop)
     }
 
+    async fn set_node(node: &Arc<Node>, id: &str, member: Option<Member>) {
+        let id = id.to_owned();
+        let written = node.write(move |store| store.set_node(&id, member));
+        written.await.expect("saved");
+    }
+
     #[tokio::test]
     async fn only_nodes_in_the_table_are_heard() {
         let (store, member) = caller(None);
@@ -276,8 +279,7 @@ mod tests {
             software: "test".to_owned(),
             level: 1,
         };
-        node.with_store(|store| store.set_node(&stranger_id, Some(described)))
-            .expect("added");
+        set_node(&node, &stranger_id, Some(described)).await;
         push(&address, &member, &id, Some(&stranger))
             .await
             .expect("heard");
@@ -286,8 +288,7 @@ mod tests {
         let elsewhere = push(&address, &member, &stranger_id, Some(&stranger)).await;
         assert_eq!(elsewhere.expect_err("trusted").code(), Code::Unavailable);
 
-        node.with_store(|store| store.set_node(&stranger_id, None))
-            .expect("removed");
+        set_node(&node, &stranger_id, None).await;
         let removed = push(&address, &member, &id, Some(&stranger)).await;
         assert_eq!(removed.expect_err("heard").code(), Code::PermissionDenied);
     }

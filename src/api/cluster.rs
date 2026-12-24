@@ -1,11 +1,11 @@
 //! The routes about the cluster itself: its nodes, and the tokens to join it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{delete, get, post};
@@ -13,10 +13,11 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ApiError, blocking, confirmed};
+use super::{ApiError, confirmed};
 use crate::cluster::JoinToken;
 use crate::defaults;
 use crate::node::Node;
+use crate::store::Store;
 use crate::time::now_millis;
 
 /// Addresses a token holds at most, to keep it short enough to copy.
@@ -25,28 +26,78 @@ const TOKEN_ADDRESSES: usize = 3;
 pub(super) fn routes(router: Router<Arc<Node>>) -> Router<Arc<Node>> {
     router
         .route("/v1/nodes", get(nodes))
+        .route("/v1/nodes/{node}", delete(remove_node))
         .route("/v1/api-token", post(rotate_api_token))
         .route("/v1/join-tokens", get(tokens).post(create_token))
         .route("/v1/join-tokens/{id}", delete(revoke_token))
 }
 
-/// Every node, by name.
+/// Every node, by identifier: names can collide between nodes apart.
 async fn nodes(State(node): State<Arc<Node>>) -> Json<Value> {
     let nodes: BTreeMap<_, _> = node.read(|store| {
         store
             .nodes()
             .map(|(id, member)| {
                 let described = json!({
-                    "id": id,
+                    "name": member.name,
                     "address": member.address,
                     "software": member.software,
                     "level": member.level,
                 });
-                (member.name.clone(), described)
+                (id.clone(), described)
             })
             .collect()
     });
     Json(json!(nodes))
+}
+
+/// Removes a node, by identifier or name, and revokes every join token, as it
+/// may know them. `?force=true` removes a node even though it answers.
+async fn remove_node(
+    State(node): State<Arc<Node>>,
+    Path(wanted): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, ApiError> {
+    let conflict = |message: String| ApiError(StatusCode::CONFLICT, message);
+    let (id, this) = node.read(|store| {
+        let id = match store.node(&wanted) {
+            Some(Some(_)) => wanted.clone(),
+            _ => {
+                let mut named = store.nodes().filter(|(_, member)| member.name == wanted);
+                let (id, _) = named
+                    .next()
+                    .ok_or_else(|| ApiError::not_found("no such node"))?;
+                if named.next().is_some() {
+                    let message = format!("several nodes are named {wanted}: give its identifier");
+                    return Err(conflict(message));
+                }
+                id.clone()
+            }
+        };
+        Ok((id, store.node_id().to_owned()))
+    })?;
+    if id == this {
+        let message = "a node does not remove itself: stop it, then remove it from another";
+        return Err(conflict(message.to_owned()));
+    }
+    if query.as_deref() != Some("force=true")
+        && let Some(peers) = node.peers()
+        && peers.answers(&id).await
+    {
+        let message = format!("{wanted} still answers: stop it first, or use --force");
+        return Err(conflict(message));
+    }
+    let ((), missing) = node
+        .write(move |store| {
+            let tokens: Vec<_> = store.join_tokens().map(|(id, _)| id.clone()).collect();
+            for token in tokens {
+                store.set_join_token(&token, None)?;
+            }
+            store.set_node(&id, None)?;
+            Ok::<_, ApiError>(())
+        })
+        .await?;
+    Ok(confirmed(missing))
 }
 
 /// The tokens still valid: never the tokens themselves, which are not kept.
@@ -76,17 +127,15 @@ async fn create_token(
     let Json(NewToken { ttl }) =
         body.map_err(|rejection| ApiError(StatusCode::BAD_REQUEST, rejection.body_text()))?;
     let ttl = ttl.map_or(defaults::JOIN_TOKEN_TTL, Duration::from_nanos);
+    if ttl.is_zero() {
+        let message = "a token needs some time to be used".to_owned();
+        return Err(ApiError(StatusCode::BAD_REQUEST, message));
+    }
     let expiry = now_millis().saturating_add(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX));
-    let writer = node.clone();
-    let (before, answer) = blocking(move || {
-        writer.with_store(|store| {
-            let before = store.clock();
-            let addresses: Vec<_> = store
-                .nodes()
-                .filter(|(_, member)| !member.address.is_empty())
-                .map(|(_, member)| member.address.clone())
-                .take(TOKEN_ADDRESSES)
-                .collect();
+    let unreachable = node.peers().map(|peers| peers.unreachable());
+    let (mut answer, missing) = node
+        .write(move |store| {
+            let addresses = token_addresses(store, &unreachable.unwrap_or_default());
             if addresses.is_empty() {
                 let message = "no node listens for others: start one with --cluster-listen";
                 return Err(ApiError(StatusCode::CONFLICT, message.into()));
@@ -94,48 +143,52 @@ async fn create_token(
             let authority = store.cluster().map(|c| c.ca_certificate.clone());
             let token = JoinToken::generate(&authority.unwrap_or_default(), addresses)?;
             store.set_join_token(&token.id(), Some(expiry))?;
-            let answer = json!({
+            Ok(json!({
                 "id": token.id(),
                 "token": token.to_string(),
                 "expires": expiry,
-            });
-            Ok((before, answer))
+            }))
         })
-    })
-    .await?;
-    node.replicate(before).await;
+        .await?;
+    if !missing.is_empty() {
+        answer["missing"] = json!(missing);
+    }
     Ok(Json(answer))
+}
+
+/// Where a joining node asks: this node first, which surely knows the token,
+/// then others which answered lately.
+fn token_addresses(store: &Store, unreachable: &HashSet<String>) -> Vec<String> {
+    let mut members: Vec<_> = store
+        .nodes()
+        .filter(|(id, member)| !member.address.is_empty() && !unreachable.contains(*id))
+        .collect();
+    members.sort_by_key(|(id, _)| id.as_str() != store.node_id());
+    let addresses = members
+        .into_iter()
+        .map(|(_, member)| member.address.clone());
+    addresses.take(TOKEN_ADDRESSES).collect()
 }
 
 async fn revoke_token(
     State(node): State<Arc<Node>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let writer = node.clone();
-    let before = blocking(move || {
-        writer.with_store(|store| {
-            let before = store.clock();
+    let ((), missing) = node
+        .write(move |store| {
             if !store.join_tokens().any(|(known, _)| *known == id) {
                 return Err(ApiError::not_found("no such token"));
             }
-            store.set_join_token(&id, None)?;
-            Ok(before)
+            Ok(store.set_join_token(&id, None)?)
         })
-    })
-    .await?;
-    Ok(confirmed(node.replicate(before).await))
+        .await?;
+    Ok(confirmed(missing))
 }
 
 /// Replaces the API token on every node: clients need the new one.
 async fn rotate_api_token(State(node): State<Arc<Node>>) -> Result<Response, ApiError> {
-    let writer = node.clone();
-    let before = blocking(move || {
-        writer.with_store(|store| {
-            let before = store.clock();
-            store.rotate_api_token()?;
-            Ok(before)
-        })
-    })
-    .await?;
-    Ok(confirmed(node.replicate(before).await))
+    let ((), missing) = node
+        .write(|store| Ok::<_, ApiError>(store.rotate_api_token()?))
+        .await?;
+    Ok(confirmed(missing))
 }

@@ -1,6 +1,14 @@
 # Cluster design
 
-Status: proposal. Only the clean stop, the node identity, joining and replication are implemented.
+Status: proposal, partly implemented.
+
+| Sections | State |
+|---|---|
+| 3 Transport, 4 Identity and security, 6 Replication | Done |
+| 8.3 Normal stop | Done |
+| 5 Membership, 7 Placement, 8.2 Drain, 9 Rolling upgrades | Planned |
+
+Until placement is done, every node collects every target.
 
 A cluster is a set of Astrawl nodes sharing one configuration and dividing the
 targets among themselves. There is no leader, no quorum and no external service.
@@ -68,7 +76,7 @@ Three mechanisms, independent of each other:
 
 ## 3. Transport
 
-**Decision: gRPC with `tonic` over mutual TLS 1.3, on one TCP port, instead of
+**Decision: gRPC with `tonic` over mutual TLS, on one TCP port, instead of
 `quinn`.** The prototype confirmed that it carries `foca` well.
 
 | | gRPC (`tonic`) | QUIC (`quinn` 0.11.12) |
@@ -99,13 +107,15 @@ Details:
   **a node which knows others refuses to start without it**: it would believe
   itself alone and collect everything.
 - Without a certificate, a peer only reaches the TLS handshake and `Join`. Pending
-  handshakes are limited in number and time, as those of the API are.
+  handshakes are limited in time, not yet in number.
+- TLS 1.3 is what nodes negotiate, but the port also accepts 1.2: `tonic` offers
+  no way to refuse it.
 - **Every call has a limit covering all of it**, connection included
   (`tokio::time::timeout` around the call). A frozen process still accepts TCP
   connections, but never completes the TLS handshake: with `connect_timeout` and
   the request timeout alone, the prototype never declared it dead.
-- One lazy connection per peer, dropped when the peer is declared dead: reusing a
-  TCP connection which was cut would wait for its retransmission timer.
+- One lazy connection per peer, probed with HTTP/2 keepalive: one silently lost
+  is replaced in a few seconds instead of being reused forever.
 - A node ends up connected to all the others, whatever the transport, since
   probes pick random members.
 
@@ -117,7 +127,7 @@ Details:
 - `node_id` is the first 16 bytes of the SHA-256 of its public key
   (`SubjectPublicKeyInfo`), written in hexadecimal. It cannot be claimed without
   the private key, even by someone holding the CA key.
-- The **name** (`--node-name`, host name by default) is for people. It follows
+- The **name** (`--node-name`, `node-` and the start of the identifier by default) is for people. It follows
   the rules of object names.
 
 ### 4.2 Certificates
@@ -228,6 +238,8 @@ What it protects from:
 
 A node told by a member that it was removed stops collecting, records it and
 exits. It then refuses to start until its data directory is emptied.
+
+Expired join tokens stay in `config.json`: they are a few bytes each.
 
 Like any write, a removal acts on each node once received: a part of the cluster
 which is cut off keeps accepting the removed node, and the revoked tokens, until
@@ -374,8 +386,9 @@ for good.
 - **Push**, at each write: the object goes directly to every alive node. For each
   peer, a task keeps the set of objects still to send and sends their latest
   value, so that a burst of writes becomes a few large messages.
-- **Sync**, every 10 s with a random alive node, and at once with a node coming
-  back. The two compare a digest (SHA-256 of all keys and versions, sorted). If it
+- **Sync**, every 10 s with one other node in turn, with all of them at start, and
+  at once when an unknown node calls. Random choice and an immediate exchange with
+  a returning node are planned. The two compare a digest (SHA-256 of all keys and versions, sorted). If it
   differs, the caller sends its list of versions, gets what it lacks, and pushes
   what the other lacks.
 
@@ -482,7 +495,7 @@ The owner accepts a target if it also considers itself the owner, and if each of
 its lists is at least at the level given. Once every answer has been positive **for
 1 s**, the holder finishes:
 
-1. It reads what it already received, until nothing is waiting, 5 s at most.
+1. It reads what it already received, until nothing is waiting, 1 s at most.
 2. It ends its calls, and writes out what is still queued.
 3. Only then does it stop counting as a holder.
 
@@ -498,7 +511,7 @@ Why each precaution:
 - **`SAMPLED`**: with `updates_only`, the target announces the end at once, and the
   first sample only comes one interval later. Stopping before would skip one.
 - **Reading to the end**: what waits in the buffers is lost otherwise
-  ([section 8.1](#81-what-is-lost-today)).
+  ([section 8.1](#81-what-was-lost-before-step-1)).
 
 What each mode gets, from a target which follows the gNMI specification:
 
@@ -571,7 +584,8 @@ the current values, except for `updates_only` lists, which miss the changes of t
 interval for good. Only two permanent sessions per target would avoid it.
 
 **Not covered either**: changing a subscription list, or the connection of a target,
-still closes the old session before opening the new one, on the same node.
+replaces the session on the same node: the two only overlap for the time the old
+one takes to finish.
 
 ### 7.4 Stability delay
 
@@ -717,109 +731,18 @@ Within a level, unknown Protobuf fields are ignored.
 
 ## 10. Messages
 
-`proto/astrawl/cluster.proto`, compiled with the gNMI definitions:
+The messages are those of [`cluster.proto`](../proto/astrawl/cluster.proto),
+compiled with the gNMI definitions. `Joining` serves the only call open without a
+certificate, and `Cluster` those between members: `Push` and `Sync` so far.
 
-```protobuf
-syntax = "proto3";
-package astrawl.cluster.v1;
+Planned calls:
 
-service Cluster {
-  // The only call accepted without a certificate.
-  rpc Join(JoinRequest) returns (JoinResponse);
-  // Carries one membership packet. Answers are packets of their own.
-  rpc Gossip(GossipRequest) returns (GossipResponse);
-  // Asks a node said to be dead whether it is.
-  rpc Check(CheckRequest) returns (CheckResponse);
-  // Answered once the objects are on disk.
-  rpc Push(PushRequest) returns (PushResponse);
-  rpc Sync(SyncRequest) returns (SyncResponse);
-  rpc Handover(HandoverRequest) returns (HandoverResponse);
-  // Status of the collections of this node, for the API of another one.
-  rpc Status(StatusRequest) returns (StatusResponse);
-}
-
-message Version {
-  uint64 clock = 1;
-  bytes node_id = 2;
-}
-
-message Key {
-  string kind = 1;
-  string name = 2;
-}
-
-message Object {
-  Key key = 1;
-  Version version = 2;
-  // JSON as in config.json, with empty secrets. Absent once removed.
-  optional string value = 3;
-  // By field, in clear: only ever sent inside mutual TLS, never logged.
-  map<string, string> secrets = 4;
-}
-
-message JoinRequest {
-  bytes secret = 1;
-  bytes node_id = 2;
-  string name = 3;
-  string address = 4;
-  uint32 min_level = 5;
-  uint32 max_level = 6;
-  string software = 7;
-  uint64 now = 8;
-}
-message JoinResponse { repeated Object objects = 1; }
-
-message GossipRequest { bytes packet = 1; }
-message GossipResponse {}
-
-message CheckRequest {}
-message CheckResponse {
-  // It is about to exit: consider it dead.
-  bool leaving = 1;
-}
-
-message PushRequest { repeated Object objects = 1; }
-message PushResponse {}
-
-message VersionedKey {
-  Key key = 1;
-  Version version = 2;
-}
-message SyncRequest {
-  bytes digest = 1;
-  uint64 now = 2;
-  // Empty at first, given when the digests differ.
-  repeated VersionedKey versions = 3;
-}
-message SyncResponse {
-  bool same = 1;
-  uint64 now = 2;
-  // What the caller lacks, and what it should push back.
-  repeated Object objects = 3;
-  repeated Key wanted = 4;
-  // The caller had been declared dead: see the stability delay.
-  bool caller_was_dead = 5;
-}
-
-enum Progress {
-  NOT_WORKING = 0;
-  RECEIVING = 1;
-  // What came before is written to the outputs.
-  SYNCED = 2;
-  // Periodic lists only: data was received as well.
-  SAMPLED = 3;
-}
-message HeldTarget {
-  string name = 1;
-  map<string, Progress> subscription_lists = 2;
-}
-message HandoverRequest { repeated HeldTarget targets = 1; }
-// The targets the owner has. The caller stops after 1 s of such answers.
-message HandoverResponse { repeated string taken = 1; }
-
-message StatusRequest {}
-message StatusResponse { string status = 1; }
-```
+| Call | Purpose |
+|---|---|
+| `Gossip` | Carries one membership packet |
+| `Check` | Asks a node said to be dead whether it is |
+| `Handover` | The holder tells what it collects, the owner answers what it took |
+| `Status` | Collections of a node, for the API of another one |
 
 Messages are limited to 64 MiB. A joining node receives everything in one answer:
 about 5 MB for 10,000 targets of 500 bytes.
@@ -828,7 +751,7 @@ about 5 MB for 10,000 targets of 500 bytes.
 
 | File | Content | Replicated |
 |---|---|---|
-| `config.json` | Every replicated object, secrets sealed. Format 3 | Yes |
+| `config.json` | Every replicated object, secrets sealed. Format 4 | Yes |
 | `node.json` | Below | Never |
 | `key` | Seals the secrets of this node | Never |
 | `ca.crt`, `token` | Copies for the local CLI, rewritten when they change | Derived |
@@ -962,7 +885,7 @@ prototype.
 | Step | Content | Done when |
 |---|---|---|
 | 0. Prototype | Done, see [section 5.2](#52-what-was-measured) | An endurance run under load is in progress |
-| 1. Clean stop | Collections which finish, `Node::stop`. Useful to a single node, and independent of the rest | Nothing received is lost by a release or a stop, even with a slow output ([8.1](#81-what-is-lost-today)) |
+| 1. Clean stop | Collections which finish, `Node::stop`. Useful to a single node, and independent of the rest | Nothing received is lost by a release or a stop, even with a slow output ([8.1](#81-what-was-lost-before-step-1)) |
 | 1b. Identity | CA, `node.json`, format 3, API certificate signed by the CA | A single node works as before; the CLI trusts `ca.crt` |
 | 2. Join | Cluster port, node table, tokens, `Join` | A node joins and holds the same objects; every refusal of 4.3 and 4.5 is tested |
 | 3. Membership | `Gossip`, search for absent nodes, `node list` and `remove` | Death, return and removal are seen; two nodes heal; no wrong death after a partition; a node dying while in doubt is noticed |

@@ -1,9 +1,10 @@
 //! A node served in the test process, and a client of its API.
 
-use astrawl::api::{self, Answer, Client, Identity};
+use astrawl::api::{Answer, Client, Identity};
 use astrawl::cluster::{self, JoinToken, Joiner};
 use astrawl::identity;
 use astrawl::node::Node;
+use astrawl::serve;
 use axum::http::{HeaderName, Method, StatusCode};
 use serde_json::Value;
 use tokio::net::TcpListener;
@@ -11,6 +12,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::directory::Directory;
+use super::proxy::Proxy;
 use super::soon;
 
 /// How a test node listens for other nodes.
@@ -31,7 +33,9 @@ pub struct TestNode {
     address: std::net::SocketAddr,
     cluster: Option<std::net::SocketAddr>,
     stop: oneshot::Sender<()>,
-    server: JoinHandle<()>,
+    server: JoinHandle<std::io::Result<()>>,
+    /// What the others reach it through, when it does not give its own address.
+    pub relay: Option<Proxy>,
 }
 
 impl TestNode {
@@ -51,7 +55,18 @@ impl TestNode {
         Self::start_in(Directory::new(), Listen::New(name)).await
     }
 
+    /// A node which the others reach through [`TestNode::relay`]: the first of a
+    /// cluster without a token, or one joining.
+    pub async fn start_relayed(name: &str, token: Option<&JoinToken>) -> Self {
+        let listen = token.map_or(Listen::New(name), |token| Listen::Joining(name, token));
+        Self::start_as(Directory::new(), listen, true).await
+    }
+
     async fn start_in(directory: Directory, listen: Listen<'_>) -> Self {
+        Self::start_as(directory, listen, false).await
+    }
+
+    async fn start_as(directory: Directory, listen: Listen<'_>, relayed: bool) -> Self {
         let mut store = directory.open();
         let address = match listen {
             Listen::Never => None,
@@ -65,21 +80,29 @@ impl TestNode {
         let cluster = members
             .as_ref()
             .map(|listener| listener.local_addr().expect("address"));
+        let relay = match cluster {
+            Some(cluster) if relayed => Some(Proxy::start(cluster.to_string()).await),
+            _ => None,
+        };
+        let announced = relay
+            .as_ref()
+            .map(Proxy::address)
+            .or_else(|| cluster.map(|cluster| cluster.to_string()));
         if let Listen::New(name) | Listen::Joining(name, _) = listen {
             let local = identity::local_node(&store, Some(name)).expect("local node");
             if let Listen::Joining(_, token) = listen {
                 let joiner = Joiner {
                     node_id: local.id,
                     name: local.name,
-                    address: cluster.expect("listening").to_string(),
+                    address: announced.clone().expect("listening"),
                 };
                 let joined = cluster::join(&mut store, token, None, &joiner).await;
                 joined.expect("join");
             }
         }
         let identity = Identity::load_or_create(&mut store, &[], None).expect("identity");
-        if let Some(cluster) = cluster {
-            cluster::register(&mut store, &identity, &cluster.to_string()).expect("registered");
+        if let Some(announced) = &announced {
+            cluster::register(&mut store, &identity, announced).expect("registered");
         }
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
@@ -90,25 +113,7 @@ impl TestNode {
             let stop = async {
                 let _ = stopped.await;
             };
-            let (closing, closed) = oneshot::channel::<()>();
-            let stop = async {
-                stop.await;
-                let _ = closing.send(());
-            };
-            let others = async {
-                match members {
-                    Some(listener) => {
-                        let closed = async {
-                            let _ = closed.await;
-                        };
-                        cluster::serve(listener, &identity, node.clone(), closed).await
-                    }
-                    None => Ok(()),
-                }
-            };
-            let served = tokio::join!(api::serve(listener, &identity, node.clone(), stop), others);
-            served.0.expect("serve");
-            served.1.expect("serve the cluster");
+            serve::serve(listener, members, &identity, node, stop).await
         });
         Self {
             directory,
@@ -118,6 +123,7 @@ impl TestNode {
             cluster,
             stop,
             server,
+            relay,
         }
     }
 
@@ -152,8 +158,15 @@ impl TestNode {
     /// Stops the node, releasing its data directory.
     pub async fn stop(self) -> Directory {
         let _ = self.stop.send(());
-        soon(self.server).await.expect("server task");
+        let served = soon(self.server).await.expect("server task");
+        served.expect("serve");
         self.directory
+    }
+
+    /// Waits for the node to stop on its own, and returns why it did.
+    pub async fn failed(self) -> String {
+        let served = soon(self.server).await.expect("server task");
+        served.expect_err("stopped without a reason").to_string()
     }
 
     /// Sends a request with any token and headers.

@@ -1,5 +1,5 @@
 //! Who the cluster and the node are: the cluster CA and API token, replicated
-//! one day, and the key and certificate of this node, which stay here.
+//! between nodes, and the key and certificate of this node, which stay here.
 
 use aws_lc_rs::{digest, rand};
 use base64::Engine;
@@ -102,6 +102,10 @@ pub struct LocalNode {
 /// Reads who this node is, creating its key if it has none. `name` renames it.
 pub fn local_node(store: &Store, name: Option<&str>) -> Result<LocalNode, StoreError> {
     let node = read_node(store)?;
+    // Not for a node alone: there is nobody to mistake it for another.
+    if node.is_none() && store.nodes().nth(1).is_some() {
+        return Err(StoreError::LostIdentity(NODE_FILE.into()));
+    }
     let key = match &node {
         Some(node) => store.unseal(&node.key)?,
         None => KeyPair::generate().map_err(failed)?.serialize_pem(),
@@ -138,6 +142,13 @@ pub fn local_node(store: &Store, name: Option<&str>) -> Result<LocalNode, StoreE
         write_node(store, &node)?;
     }
     Ok(LocalNode { id, name })
+}
+
+/// Refuses names a certificate cannot hold.
+pub fn check_names(names: &[String]) -> Result<(), StoreError> {
+    CertificateParams::new(names.to_vec())
+        .map(drop)
+        .map_err(failed)
 }
 
 /// What the node presents, and what it asks from clients of its API.
@@ -228,7 +239,7 @@ fn read_node(store: &Store) -> Result<Option<NodeFile>, StoreError> {
     let corrupted = |reason: String| StoreError::Corrupted(NODE_FILE.into(), reason);
     let node: NodeFile = serde_json::from_str(&text).map_err(|e| corrupted(e.to_string()))?;
     if node.format != NODE_FORMAT {
-        return Err(StoreError::UnsupportedFormat(node.format));
+        return Err(StoreError::UnsupportedFormat(NODE_FILE.into(), node.format));
     }
     Ok(Some(node))
 }

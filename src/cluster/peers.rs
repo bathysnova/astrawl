@@ -2,18 +2,18 @@
 //! a periodic synchronisation repairs whatever a push missed.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::Serialize;
 use tokio::sync::Notify;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout_at};
-use tonic::Status;
 use tonic::transport::Channel;
+use tonic::{Code, Status};
 
 use super::tls;
 use crate::collect::describe;
 use crate::defaults;
-use crate::node::Node;
+use crate::node::{Node, lock};
 use crate::proto::cluster::cluster_client::ClusterClient;
 use crate::proto::cluster::{Object, PushRequest, SyncRequest};
 use crate::time::now_millis;
@@ -44,14 +44,11 @@ pub(crate) struct Peers {
     authority: [u8; 32],
     /// By node identifier, with the address they lead to.
     channels: Mutex<HashMap<String, (String, Channel)>>,
-    /// Nodes whose last call failed: writes do not wait for them.
-    unreachable: Mutex<HashSet<String>>,
+    /// Nodes whose last call failed, with whether they called since. Writes do
+    /// not wait for those which did not.
+    unreachable: Mutex<HashMap<String, bool>>,
     /// Set to synchronise with every node at once.
     pub(super) wake: Notify,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Peers {
@@ -74,7 +71,7 @@ impl Peers {
         }
     }
 
-    /// The other nodes which listen.
+    /// The other nodes, including those which cannot be called.
     fn list(&self) -> Vec<Peer> {
         let Some(node) = self.node.upgrade() else {
             return Vec::new();
@@ -82,7 +79,7 @@ impl Peers {
         node.read(|store| {
             store
                 .nodes()
-                .filter(|(id, member)| **id != self.id && !member.address.is_empty())
+                .filter(|(id, _)| **id != self.id)
                 .map(|(id, member)| Peer {
                     id: id.clone(),
                     name: member.name.clone(),
@@ -90,6 +87,13 @@ impl Peers {
                 })
                 .collect()
         })
+    }
+
+    /// The other nodes which can be called.
+    fn callable(&self) -> Vec<Peer> {
+        let mut peers = self.list();
+        peers.retain(|peer| !peer.address.is_empty());
+        peers
     }
 
     fn client(&self, peer: &Peer) -> Result<ClusterClient<Channel>, Status> {
@@ -102,7 +106,7 @@ impl Peers {
                 let endpoint =
                     tls::channel(&peer.address, self.authority, Some(&peer.id), identity)
                         .map_err(|e| Status::unavailable(describe(&e)))?;
-                let channel = tls::lazy(endpoint);
+                let channel = endpoint.connect_lazy();
                 channels.insert(peer.id.clone(), (peer.address.clone(), channel.clone()));
                 channel
             }
@@ -114,22 +118,48 @@ impl Peers {
 
     /// Remembers whether a node answers, and says so when that changes.
     fn answered(&self, peer: &Peer, failure: Option<&Status>) {
+        let removed = failure.is_some_and(|status| status.code() == Code::PermissionDenied);
+        if removed && let Some(node) = self.node.upgrade() {
+            // Only a member refuses like this, and only a removed node.
+            node.set_removed();
+        }
         let mut unreachable = lock(&self.unreachable);
         match failure {
-            Some(status) if unreachable.insert(peer.id.clone()) => {
-                eprintln!("node {}: {}", peer.name, status.message());
+            Some(status) => {
+                if unreachable.insert(peer.id.clone(), false).is_none() {
+                    let (name, address) = (&peer.name, &peer.address);
+                    eprintln!("node {name} ({address}): {}", describe(status));
+                }
             }
-            None if unreachable.remove(&peer.id) => {
-                eprintln!("node {}: answering again", peer.name);
+            None => {
+                if unreachable.remove(&peer.id).is_some() {
+                    eprintln!("node {}: answering again", peer.name);
+                }
             }
-            _ => {}
         }
     }
 
-    /// A node which calls is back: writes wait for it again.
-    pub(super) fn heard(&self, id: &str, name: &str) {
-        if lock(&self.unreachable).remove(id) {
-            eprintln!("node {name}: answering again");
+    /// A node which calls may be back: the next write waits for it again. That
+    /// it calls does not tell that it can be called, so nothing is said yet.
+    pub(super) fn heard(&self, id: &str) {
+        if let Some(called) = lock(&self.unreachable).get_mut(id) {
+            *called = true;
+        }
+    }
+
+    /// Identifiers of the nodes whose last call failed, and which did not call
+    /// since.
+    pub(crate) fn unreachable(&self) -> HashSet<String> {
+        let unreachable = lock(&self.unreachable);
+        let silent = unreachable.iter().filter(|(_, called)| !**called);
+        silent.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Whether the node of this identifier answers a call now.
+    pub(crate) async fn answers(self: &Arc<Self>, id: &str) -> bool {
+        match self.callable().into_iter().find(|peer| peer.id == id) {
+            Some(peer) => self.synchronise(&peer).await.is_ok(),
+            None => false,
         }
     }
 
@@ -144,28 +174,41 @@ impl Peers {
 
     /// Sends objects to every node, and waits for them a moment. Returns those
     /// which did not confirm.
-    pub(crate) async fn push(self: &Arc<Self>, objects: Vec<Object>) -> Vec<Missing> {
+    pub(crate) async fn push(
+        self: &Arc<Self>,
+        objects: Vec<Object>,
+        except: Option<&str>,
+    ) -> Vec<Missing> {
         let deadline = Instant::now() + defaults::PUSH_WAIT;
         let sent: Vec<_> = self
             .list()
             .into_iter()
+            .filter(|peer| Some(peer.id.as_str()) != except)
             .map(|peer| {
-                let known_down = lock(&self.unreachable).contains(&peer.id);
-                let (peers, objects, to) = (self.clone(), objects.clone(), peer.clone());
-                let call = tokio::spawn(async move { peers.push_to(&to, objects).await });
-                (peer, known_down, call)
+                let down = lock(&self.unreachable).get(&peer.id) == Some(&false);
+                let call = (!peer.address.is_empty()).then(|| {
+                    let (peers, objects, to) = (self.clone(), objects.clone(), peer.clone());
+                    tokio::spawn(async move { peers.push_to(&to, objects).await })
+                });
+                (peer, down, call)
             })
             .collect();
         let mut missing = Vec::new();
-        for (peer, known_down, call) in sent {
-            let reason = if known_down {
-                Some("unreachable".to_owned())
-            } else {
-                match timeout_at(deadline, call).await {
+        for (peer, down, call) in sent {
+            let reason = match call {
+                None => Some("does not listen for others".to_owned()),
+                Some(_) if down => Some("unreachable".to_owned()),
+                Some(call) => match timeout_at(deadline, call).await {
                     Ok(Ok(Ok(()))) => None,
-                    Ok(Ok(Err(status))) => Some(status.message().to_owned()),
-                    Ok(Err(_)) | Err(_) => Some("no answer in time".to_owned()),
-                }
+                    Ok(Ok(Err(status))) => Some(describe(&status)),
+                    Ok(Err(_)) | Err(_) => {
+                        // The call goes on, and tells if it succeeds. Until
+                        // then, later writes are not slowed down.
+                        let late = Status::deadline_exceeded("no answer in time");
+                        self.answered(&peer, Some(&late));
+                        Some(late.message().to_owned())
+                    }
+                },
             };
             missing.extend(reason.map(|reason| Missing {
                 node: peer.name,
@@ -217,7 +260,7 @@ impl Peers {
 
     async fn synchronise_all(self: &Arc<Self>) {
         let calls: Vec<_> = self
-            .list()
+            .callable()
             .into_iter()
             .map(|peer| {
                 let peers = self.clone();
@@ -244,7 +287,7 @@ impl Peers {
         loop {
             tokio::select! {
                 _ = ticks.tick() => {
-                    let peers = self.list();
+                    let peers = self.callable();
                     if let Some(peer) = peers.get(turn % peers.len().max(1)) {
                         let synchronised = self.synchronise(peer).await;
                         self.answered(peer, synchronised.as_ref().err());

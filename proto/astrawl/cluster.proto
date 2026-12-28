@@ -13,6 +13,8 @@ service Cluster {
   // Answered once the objects are on disk.
   rpc Push(PushRequest) returns (PushResponse);
   rpc Sync(SyncRequest) returns (SyncResponse);
+  // Sent to every other node each second: proves it alive.
+  rpc Ping(PingRequest) returns (PingResponse);
 }
 
 message Version {
@@ -80,4 +82,21 @@ message SyncResponse {
   repeated Object objects = 3;
   // What it should push back.
   repeated Key wanted = 4;
+}
+
+message PingRequest {
+  // New at each start of the caller.
+  uint64 instance = 1;
+  // The caller is stopping.
+  bool leaving = 2;
+}
+
+message PingResponse {
+  uint64 instance = 1;
+  bool leaving = 2;
+  // Of every key and version, as in SyncRequest.
+  bytes digest = 3;
+  // By node identifier, how long ago in milliseconds the answering node got an
+  // answer from it. Never what it heard from others.
+  map<string, uint64> reached = 4;
 }

@@ -85,11 +85,20 @@ pub(crate) async fn node(command: NodeCommand) -> Result<(), BoxError> {
         let mut rows: Vec<_> = entries(&nodes)
             .map(|(id, node)| {
                 let text = |field: &str| node[field].as_str().unwrap_or("-").to_owned();
-                vec![text("name"), id.clone(), text("address"), text("software")]
+                let mut state = text("state");
+                if let Some(silent) = node["silent"].as_u64() {
+                    let silent = Duration::from_secs(Duration::from_nanos(silent).as_secs());
+                    state = format!("{state} {}", duration::format(silent));
+                }
+                if node["duplicated"] == true {
+                    state.push_str(", duplicated");
+                }
+                let (address, software) = (text("address"), text("software"));
+                vec![text("name"), state, id.clone(), address, software]
             })
             .collect();
         rows.sort();
-        render::table(&["NAME", "ID", "ADDRESS", "VERSION"], &rows)
+        render::table(&["NAME", "STATE", "ID", "ADDRESS", "VERSION"], &rows)
     };
     Ok(render::print(&text)?)
 }

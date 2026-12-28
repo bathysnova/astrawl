@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{ApiError, confirmed};
-use crate::cluster::JoinToken;
+use crate::cluster::{Health, JoinToken};
 use crate::defaults;
 use crate::node::Node;
 use crate::store::Store;
@@ -32,9 +32,10 @@ pub(super) fn routes(router: Router<Arc<Node>>) -> Router<Arc<Node>> {
         .route("/v1/join-tokens/{id}", delete(revoke_token))
 }
 
-/// Every node, by identifier: names can collide between nodes apart.
+/// Every node, by identifier: names can collide between nodes apart. Their state
+/// is as this node sees it, and only told when it listens for the others.
 async fn nodes(State(node): State<Arc<Node>>) -> Json<Value> {
-    let nodes: BTreeMap<_, _> = node.read(|store| {
+    let mut nodes: BTreeMap<_, _> = node.read(|store| {
         store
             .nodes()
             .map(|(id, member)| {
@@ -46,8 +47,34 @@ async fn nodes(State(node): State<Arc<Node>>) -> Json<Value> {
                 });
                 (id.clone(), described)
             })
-            .collect()
+            .collect::<BTreeMap<_, _>>()
     });
+    if let Some(peers) = node.peers() {
+        let this = node.read(|store| store.node_id().to_owned());
+        for (id, described) in &mut nodes {
+            // Only nodes which listen are pinged.
+            if *id != this && described["address"] == "" {
+                continue;
+            }
+            let (health, duplicated) = peers.health(id);
+            let (state, silent) = match health {
+                _ if *id == this => ("alive", None),
+                Health::Alive => ("alive", None),
+                Health::Leaving => ("leaving", None),
+                Health::Stopped => ("stopped", None),
+                Health::Dead(silent) => ("dead", silent),
+                Health::Unknown => ("unknown", None),
+            };
+            described["state"] = json!(state);
+            if let Some(silent) = silent {
+                // In nanoseconds, as every duration.
+                described["silent"] = json!(u64::try_from(silent.as_nanos()).unwrap_or(u64::MAX));
+            }
+            if duplicated {
+                described["duplicated"] = json!(true);
+            }
+        }
+    }
     Json(json!(nodes))
 }
 

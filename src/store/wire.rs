@@ -129,6 +129,10 @@ impl Store {
 
     /// Equal for two nodes holding the same versions.
     pub(crate) fn digest(&self) -> Vec<u8> {
+        self.digest.get_or_init(|| self.compute_digest()).clone()
+    }
+
+    fn compute_digest(&self) -> Vec<u8> {
         let mut context = digest::Context::new(&digest::SHA256);
         for e in self.entries() {
             let line = format!("{}/{} {}\n", e.kind, e.name, e.version);

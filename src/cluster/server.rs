@@ -3,6 +3,7 @@
 use std::io;
 use std::sync::Arc;
 
+use aws_lc_rs::rand;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::sleep;
@@ -23,7 +24,8 @@ use crate::node::Node;
 use crate::proto::cluster::cluster_server::{Cluster, ClusterServer};
 use crate::proto::cluster::joining_server::{Joining, JoiningServer};
 use crate::proto::cluster::{
-    JoinRequest, JoinResponse, PushRequest, PushResponse, SyncRequest, SyncResponse,
+    JoinRequest, JoinResponse, PingRequest, PingResponse, PushRequest, PushResponse, SyncRequest,
+    SyncResponse,
 };
 use crate::store::StoreError;
 use crate::time::now_millis;
@@ -44,6 +46,7 @@ pub async fn serve(
         chain.clone(),
         identity.key.clone(),
         fingerprint(&authority),
+        instance()?,
     ));
     node.set_peers(peers.clone());
 
@@ -68,6 +71,8 @@ pub async fn serve(
     let members = tonic::service::interceptor::InterceptedService::new(members, known);
 
     let (stopping, stopped) = oneshot::channel();
+    // The others learn at once that this node is stopping.
+    let leaving = peers.clone();
     let server = Server::builder()
         .timeout(defaults::CLUSTER_CALL_TIMEOUT)
         .tls_config(tls)
@@ -76,6 +81,7 @@ pub async fn serve(
         .add_service(members)
         .serve_with_incoming_shutdown(TcpIncoming::from(listener), async move {
             shutdown.await;
+            leaving.leave().await;
             let _ = stopping.send(());
         });
     tokio::select! {
@@ -91,6 +97,17 @@ pub async fn serve(
     }
 }
 
+/// A number telling this process from any other.
+fn instance() -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    rand::fill(&mut bytes).map_err(|_| io::Error::other("no random number"))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// Identifier of the node calling, taken from its certificate.
+#[derive(Clone)]
+struct Caller(String);
+
 /// Lets through the calls of the nodes of the cluster, checked at each request so
 /// that a removal applies to open connections.
 #[derive(Clone)]
@@ -100,7 +117,7 @@ struct Known {
 }
 
 impl Interceptor for Known {
-    fn call(&mut self, request: Request<()>) -> Result<Request<()>, Status> {
+    fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
         // Signed by the CA of the cluster: TLS refuses any other.
         let certificates = request.peer_certs();
         let certificate = certificates
@@ -114,7 +131,7 @@ impl Interceptor for Known {
             .read(|store| store.node(&id).map(|node| node.is_some()))
         {
             Some(true) => {
-                self.peers.heard(&id);
+                request.extensions_mut().insert(Caller(id));
                 Ok(request)
             }
             Some(false) => Err(Status::permission_denied("this node was removed")),
@@ -182,6 +199,21 @@ impl Cluster for Members {
             Ok::<_, StoreError>(answer)
         });
         Ok(Response::new(answer.map_err(internal)?))
+    }
+
+    async fn ping(&self, request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
+        let Caller(id) = request
+            .extensions()
+            .get()
+            .cloned()
+            .ok_or_else(|| Status::internal("unidentified caller"))?;
+        let answer = self
+            .0
+            .peers()
+            .and_then(|peers| peers.pinged(&id, request.into_inner()));
+        answer
+            .map(Response::new)
+            .ok_or_else(|| Status::unavailable("not serving yet"))
     }
 }
 

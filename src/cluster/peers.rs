@@ -2,21 +2,24 @@
 //! a periodic synchronisation repairs whatever a push missed.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, MissedTickBehavior, interval, timeout_at};
+use tokio::time::{Instant, MissedTickBehavior, interval, timeout, timeout_at};
 use tonic::transport::Channel;
 use tonic::{Code, Status};
 
+use super::liveness::{Health, Liveness};
 use super::tls;
 use crate::collect::describe;
 use crate::defaults;
 use crate::node::{Node, lock};
 use crate::proto::cluster::cluster_client::ClusterClient;
-use crate::proto::cluster::{Object, PushRequest, SyncRequest};
+use crate::proto::cluster::{Object, PingRequest, PingResponse, PushRequest, SyncRequest};
 use crate::store::Store;
 use crate::time::now_millis;
 
@@ -46,11 +49,25 @@ pub(crate) struct Peers {
     authority: [u8; 32],
     /// By node identifier, with the address they lead to.
     channels: Mutex<HashMap<String, (String, Channel)>>,
-    /// Nodes whose last call failed, with whether they called since. Writes do
-    /// not wait for those which did not.
-    unreachable: Mutex<HashMap<String, bool>>,
+    /// Nodes whose last call failed. Writes do not wait for them.
+    unreachable: Mutex<HashSet<String>>,
     /// Set to synchronise with every node at once.
     pub(super) wake: Notify,
+    liveness: Mutex<Liveness>,
+    /// New at each start, to tell this process from another one using the same
+    /// data directory.
+    instance: u64,
+    /// Set once this node is stopping.
+    leaving: AtomicBool,
+    /// Failed pings in a row.
+    failures: Mutex<HashMap<String, u32>>,
+    /// Nodes whose last answer to a ping showed other versions than ours.
+    differed: Mutex<HashSet<String>>,
+    /// Nodes to synchronise with without waiting, and what tells so.
+    behind: Mutex<HashSet<String>>,
+    lagging: Notify,
+    /// Nodes reported dead or stopped, to say so once.
+    gone: Mutex<HashSet<String>>,
 }
 
 impl Peers {
@@ -60,6 +77,7 @@ impl Peers {
         chain: String,
         key: String,
         authority: [u8; 32],
+        instance: u64,
     ) -> Self {
         Self {
             node: Arc::downgrade(node),
@@ -70,6 +88,14 @@ impl Peers {
             channels: Mutex::default(),
             unreachable: Mutex::default(),
             wake: Notify::new(),
+            liveness: Mutex::new(Liveness::new(Instant::now())),
+            instance,
+            leaving: AtomicBool::new(false),
+            failures: Mutex::default(),
+            differed: Mutex::default(),
+            behind: Mutex::default(),
+            lagging: Notify::new(),
+            gone: Mutex::default(),
         }
     }
 
@@ -128,33 +154,30 @@ impl Peers {
         let mut unreachable = lock(&self.unreachable);
         match failure {
             Some(status) => {
-                if unreachable.insert(peer.id.clone(), false).is_none() {
+                if unreachable.insert(peer.id.clone()) {
                     let (name, address) = (&peer.name, &peer.address);
                     eprintln!("node {name} ({address}): {}", describe(status));
                 }
             }
             None => {
-                if unreachable.remove(&peer.id).is_some() {
+                if unreachable.remove(&peer.id) {
                     eprintln!("node {}: answering again", peer.name);
                 }
             }
         }
     }
 
-    /// A node which calls may be back: the next write waits for it again. That
-    /// it calls does not tell that it can be called, so nothing is said yet.
-    pub(super) fn heard(&self, id: &str) {
-        if let Some(called) = lock(&self.unreachable).get_mut(id) {
-            *called = true;
-        }
+    /// Identifiers of the nodes whose last call failed.
+    pub(crate) fn unreachable(&self) -> HashSet<String> {
+        lock(&self.unreachable).clone()
     }
 
-    /// Identifiers of the nodes whose last call failed, and which did not call
-    /// since.
-    pub(crate) fn unreachable(&self) -> HashSet<String> {
-        let unreachable = lock(&self.unreachable);
-        let silent = unreachable.iter().filter(|(_, called)| !**called);
-        silent.map(|(id, _)| id.clone()).collect()
+    /// What is known of the node of this identifier, and whether two processes
+    /// use it.
+    pub(crate) fn health(&self, id: &str) -> (Health, bool) {
+        let liveness = lock(&self.liveness);
+        let now = Instant::now();
+        (liveness.health(id, now), liveness.duplicated(id, now))
     }
 
     /// Whether the node of this identifier answers a call now.
@@ -187,7 +210,7 @@ impl Peers {
             .into_iter()
             .filter(|peer| Some(peer.id.as_str()) != except)
             .map(|peer| {
-                let down = lock(&self.unreachable).get(&peer.id) == Some(&false);
+                let down = lock(&self.unreachable).contains(&peer.id);
                 let call = (!peer.address.is_empty()).then(|| {
                     let (peers, objects, to) = (self.clone(), objects.clone(), peer.clone());
                     tokio::spawn(async move { peers.push_to(&to, objects).await })
@@ -287,9 +310,131 @@ impl Peers {
         while calls.join_next().await.is_some() {}
     }
 
-    /// Synchronises with every node at start and when woken, and with one of
-    /// them in turn from time to time.
-    pub(super) async fn run(self: Arc<Self>) {
+    /// Records what a node said of itself when asking or answering.
+    fn said(&self, id: &str, name: &str, instance: u64, leaving: bool) {
+        let duplicated = lock(&self.liveness).said(id, instance, leaving, Instant::now());
+        if duplicated {
+            eprintln!(
+                "node {name}: two processes use its identity, probably a copied data \
+                 directory: stop one and give it an empty one"
+            );
+        }
+    }
+
+    /// Answers the ping of the node of this identifier.
+    pub(super) fn pinged(&self, id: &str, request: PingRequest) -> Option<PingResponse> {
+        let name = self.read(|store| store.node(id).flatten().map(|n| n.name.clone()));
+        let name = name.flatten().unwrap_or_else(|| id.to_owned());
+        self.said(id, &name, request.instance, request.leaving);
+        let reached = lock(&self.liveness)
+            .reached(Instant::now())
+            .map(|(id, age)| {
+                let age = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
+                (id.clone(), age)
+            })
+            .collect();
+        Some(PingResponse {
+            instance: self.instance,
+            leaving: self.leaving.load(Ordering::SeqCst),
+            digest: self.read(Store::digest)?,
+            reached,
+        })
+    }
+
+    async fn ping(self: Arc<Self>, peer: Peer) {
+        let request = PingRequest {
+            instance: self.instance,
+            leaving: self.leaving.load(Ordering::SeqCst),
+        };
+        let asked = Instant::now();
+        let answer = match self.client(&peer) {
+            Ok(mut client) => timeout(defaults::PING_TIMEOUT, client.ping(request))
+                .await
+                .unwrap_or_else(|_| Err(Status::deadline_exceeded("no answer in time"))),
+            Err(status) => Err(status),
+        };
+        self.answered(&peer, answer.as_ref().err());
+        let Ok(answer) = answer.map(tonic::Response::into_inner) else {
+            let mut failures = lock(&self.failures);
+            let failed = failures.entry(peer.id.clone()).or_default();
+            *failed += 1;
+            // The connection may be lost without either side knowing.
+            if *failed >= defaults::PING_FAILURES_TO_RECONNECT {
+                *failed = 0;
+                lock(&self.channels).remove(&peer.id);
+            }
+            return;
+        };
+        lock(&self.failures).remove(&peer.id);
+        self.said(&peer.id, &peer.name, answer.instance, answer.leaving);
+        let reached = answer.reached.into_iter();
+        let reached = reached.map(|(id, age)| (id, Duration::from_millis(age)));
+        lock(&self.liveness).answered(&peer.id, asked, reached, &self.id);
+        if self.read(Store::digest).is_some_and(|d| d == answer.digest) {
+            lock(&self.differed).remove(&peer.id);
+        } else if !lock(&self.differed).insert(peer.id.clone()) {
+            // Twice in a row: not only a write on its way.
+            lock(&self.differed).remove(&peer.id);
+            lock(&self.behind).insert(peer.id);
+            self.lagging.notify_one();
+        }
+    }
+
+    /// Says which nodes are now considered gone, and which are back.
+    fn report(&self) {
+        for peer in self.callable() {
+            let (health, _) = self.health(&peer.id);
+            let mut gone = lock(&self.gone);
+            match health {
+                Health::Dead(_) | Health::Stopped => {
+                    if gone.insert(peer.id) {
+                        let what = match health {
+                            Health::Stopped => "has stopped",
+                            _ => "is considered dead",
+                        };
+                        eprintln!("node {} {what}", peer.name);
+                    }
+                }
+                Health::Alive => {
+                    if gone.remove(&peer.id) {
+                        eprintln!("node {} is alive again", peer.name);
+                    }
+                }
+                Health::Leaving | Health::Unknown => {}
+            }
+        }
+    }
+
+    /// Pings every other node, each second.
+    async fn ping_all(self: &Arc<Self>) {
+        // Aborted if this is dropped.
+        let mut calls = JoinSet::new();
+        let mut ticks = interval(defaults::PING_INTERVAL);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            while calls.try_join_next().is_some() {}
+            for peer in self.callable() {
+                calls.spawn(self.clone().ping(peer));
+            }
+            self.report();
+        }
+    }
+
+    /// Tells every node that this one is stopping, so that they do not wait to
+    /// find out. Takes [`defaults::PING_TIMEOUT`] at most.
+    pub(super) async fn leave(self: &Arc<Self>) {
+        self.leaving.store(true, Ordering::SeqCst);
+        let mut calls = JoinSet::new();
+        for peer in self.callable() {
+            calls.spawn(self.clone().ping(peer));
+        }
+        while calls.join_next().await.is_some() {}
+    }
+
+    /// Synchronises with every node at start and when woken, with those which
+    /// pings show to differ, and with one of them in turn from time to time.
+    async fn synchronise_in_turn(self: &Arc<Self>) {
         self.synchronise_all().await;
         let mut ticks = interval(defaults::SYNC_INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -306,7 +451,21 @@ impl Peers {
                     turn = turn.wrapping_add(1);
                 }
                 () = self.wake.notified() => self.synchronise_all().await,
+                () = self.lagging.notified() => {
+                    let behind = std::mem::take(&mut *lock(&self.behind));
+                    for peer in self.callable() {
+                        if behind.contains(&peer.id) {
+                            let synchronised = self.synchronise(&peer).await;
+                            self.answered(&peer, synchronised.as_ref().err());
+                        }
+                    }
+                }
             }
         }
+    }
+
+    /// Keeps up with the other nodes until dropped.
+    pub(super) async fn run(self: Arc<Self>) {
+        tokio::join!(self.ping_all(), self.synchronise_in_turn());
     }
 }

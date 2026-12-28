@@ -14,7 +14,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -311,6 +311,8 @@ pub struct Store {
     node_id: String,
     /// Objects of other nodes already reported as unreadable.
     skipped: BTreeSet<String>,
+    /// Of the current state, once asked for.
+    digest: OnceLock<Vec<u8>>,
     /// Locked as long as it is open.
     _lock: File,
 }
@@ -380,6 +382,7 @@ impl Store {
             problems,
             node_id: String::new(),
             skipped: BTreeSet::new(),
+            digest: OnceLock::new(),
             _lock: lock,
         })
     }
@@ -553,6 +556,7 @@ impl Store {
             self.problems = next.config.problems();
         }
         self.state = next;
+        self.digest = OnceLock::new();
         Ok(())
     }
 

@@ -6,7 +6,8 @@ Status: proposal, partly implemented.
 |---|---|
 | 3 Transport, 4 Identity and security, 6 Replication | Done |
 | 8.3 Normal stop | Done |
-| 5 Membership, 7 Placement, 8.2 Drain, 9 Rolling upgrades | Planned |
+| 5 Membership | Done |
+| 7 Placement, 8.2 Drain, 9 Rolling upgrades | Planned |
 
 Until placement is done, every node collects every target.
 
@@ -253,8 +254,8 @@ this necessary: any node must be able to admit another.
 Every node calls every other known node each second (`Ping`). Nothing else: no
 leader, no rumor, no new crate.
 
-- A call has 800 ms, connection included. A channel whose call failed is dropped:
-  the next one connects again.
+- A call has 800 ms, connection included. After two failed ones, the connection is
+  replaced: it may be lost without either side knowing.
 - A node is **alive** while it was proved so less than 4 s ago, by either:
   - an answer this node got from it, dated from the question;
   - another node which answered this one and had itself got an answer from it.
@@ -274,14 +275,19 @@ The settings are the same on every node, in `defaults.rs`.
 
 A ping and its answer also carry:
 
-- **A digest of the replicated versions.** When the two differ, a `Sync` starts at
-  once, instead of waiting for the periodic one.
-- **Leaving**: the node stops or is draining. Placement ignores it at once.
-- **Heard you were dead**: the answering node had declared the caller dead
-  ([section 7.4](#74-stability-delay)).
+- **Leaving**: the caller or the answering node is stopping (and later, draining).
+  It is pinged out at once, not found out. It shows as `leaving`, then `stopped`,
+  until it starts again.
 - **An instance number**, new at each start. A node which sees one identifier go
   back to an earlier instance has two processes using the same data directory: it
   says so in its logs and status. Their only effect is duplicates.
+
+An answer also carries **a digest of the replicated versions**. When it differs
+from ours twice in a row, so not only because a write is on its way, a `Sync` with
+that node starts at once.
+
+Placement will add one more: the answering node **had declared the caller dead**
+([section 7.4](#74-stability-delay)).
 
 ### 5.1 What was measured
 
@@ -316,8 +322,9 @@ Calls in the whole cluster grow with the square of its size: 100 nodes make abou
 Part of the gap in detection times comes from the settings: those of `foca` were
 not tuned further. It is the simplicity which decided.
 
-Neither prototype covers a real network, a cut in one direction only, nor the
-digest, leaving and instance fields.
+Neither prototype covers a real network or a cut in one direction only, nor had
+the digest, leaving and instance fields, which the tests of the implementation
+cover in one process.
 
 ## 6. Replication
 
@@ -360,8 +367,8 @@ for good.
   peer, a task keeps the set of objects still to send and sends their latest
   value, so that a burst of writes becomes a few large messages.
 - **Sync**, every 10 s with one other node in turn, with all of them at start, and
-  at once when an unknown node calls. An immediate one when the digests of a ping
-  differ is planned. The two compare a digest (SHA-256 of all keys and versions,
+  at once when an unknown node calls. At once also with a node whose answers
+  to pings show other versions. The two compare a digest (SHA-256 of all keys and versions,
   sorted). If it differs, the caller sends its list of versions, gets what it
   lacks, and pushes what the other lacks.
 
@@ -852,7 +859,7 @@ prototype.
 | 1b. Identity | CA, `node.json`, format 3, API certificate signed by the CA | A single node works as before; the CLI trusts `ca.crt` |
 | 2. Join | Cluster port, node table, tokens, `Join` | A node joins and holds the same objects; every refusal of 4.3 and 4.5 is tested |
 | 3. Replication (done) | Clock, `Push`, `Sync`, `missing`, `api-token rotate` | A write is everywhere within 1 s, and after a partition; a token works on any node |
-| 4. Membership | `Ping`, liveness, digest, `node list` with states | Death, return and removal are seen; two halves heal; one cut link declares nobody dead; a cut in one direction creates no gap |
+| 4. Membership (done) | `Ping`, liveness, digest, `node list` with states | Death, return and removal are seen; two halves heal; one cut link declares nobody dead; a cut in one direction creates no gap |
 | 5. Placement | Owners, `Handover`, stability delay, cluster status | Every line of the tables of 7.2 and 7.3 is tested |
 | 6. Drain | `drain`, handover on `SIGTERM` | A rolling upgrade of 3 nodes loses no change and no sample, with `drain`, and with `SIGTERM` alone when it has the time |
 | 7. Release | Image, user documentation, test at the size of section 13 | |

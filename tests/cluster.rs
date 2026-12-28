@@ -238,7 +238,8 @@ async fn a_node_which_was_away_is_reported_and_catches_up() {
     assert_eq!(status, StatusCode::OK);
     wait_until(&second, "/v1/outputs/meanwhile", true).await;
     wait_until(&second, "/v1/outputs/before", false).await;
-    // Waited for again, now that it was heard.
+    // Waited for again, once a ping got an answer.
+    wait_state(&first, "second", "alive").await;
     let body = add_output(&first, "after").await;
     assert_eq!(body.get("missing"), None, "{body}");
 }
@@ -318,6 +319,84 @@ async fn stopping_releases_the_data_directory_during_a_synchronisation() {
     let directory = second.stop().await;
 
     directory.try_open().expect("still locked");
+}
+
+/// Waits for `node` to report `state` for the node of this name, and returns how
+/// long it took.
+async fn wait_state(node: &TestNode, name: &str, state: &str) -> Duration {
+    let start = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let (_, nodes) = node.get("/v1/nodes").await;
+            let mut nodes = nodes.as_object().expect("nodes").values();
+            if nodes.any(|n| n["name"] == name && n["state"] == state) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{name} never {state}"));
+    start.elapsed()
+}
+
+#[tokio::test]
+async fn a_node_which_stops_is_seen_as_such_at_once() {
+    let first = TestNode::start_listening("first").await;
+    let (_, token) = token(&first).await;
+    let second = TestNode::join("second", &token).await;
+    wait_state(&first, "second", "alive").await;
+    wait_state(&second, "first", "alive").await;
+    let address = second.cluster_address();
+
+    let directory = second.stop().await;
+
+    // Told by the node itself, well before its silence would tell.
+    let taken = wait_state(&first, "second", "leaving").await;
+    assert!(taken < Duration::from_secs(2), "{taken:?}");
+    wait_state(&first, "second", "stopped").await;
+
+    let _second = TestNode::start_again(directory, &address).await;
+    wait_state(&first, "second", "alive").await;
+}
+
+#[tokio::test]
+async fn an_unreachable_node_is_dead_until_it_answers_again() {
+    let first = TestNode::start_listening("first").await;
+    let (_, token) = token(&first).await;
+    let second = TestNode::start_relayed("second", Some(&token)).await;
+    wait_state(&first, "second", "alive").await;
+    let relay = second.relay.as_ref().expect("relayed");
+
+    relay.cut();
+    let taken = wait_state(&first, "second", "dead").await;
+    assert!(taken > Duration::from_secs(2), "{taken:?}");
+    // It still reaches the other one.
+    wait_state(&second, "first", "alive").await;
+
+    relay.restore();
+    wait_state(&first, "second", "alive").await;
+}
+
+#[tokio::test]
+async fn a_missed_write_is_caught_up_by_the_next_pings() {
+    let first = TestNode::start_listening("first").await;
+    let (_, token) = token(&first).await;
+    let second = TestNode::start_relayed("second", Some(&token)).await;
+    wait_state(&first, "second", "alive").await;
+
+    // The push cannot reach it: it finds out by asking.
+    second.relay.as_ref().expect("relayed").cut();
+    add_output(&first, "missed").await;
+
+    // Well before the periodic synchronisation.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while second.get("/v1/outputs/missed").await.0 != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("not caught up");
 }
 
 #[tokio::test]

@@ -110,6 +110,24 @@ pub const MAX_CLUSTER_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// conflicts between changes are settled by time.
 pub const MAX_CLOCK_SKEW: Duration = Duration::from_secs(60);
 
+/// Time between two pings of each of the other nodes.
+pub const PING_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Time a ping takes at most, connection included. Shorter than the interval, so
+/// that two never overlap.
+pub const PING_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// A node is dead once nothing proved it alive for this long.
+pub const DEAD_AFTER: Duration = Duration::from_secs(4);
+
+/// Failed pings in a row after which the connection is replaced. Low enough for a
+/// new one to prove the node alive before it is dead.
+pub const PING_FAILURES_TO_RECONNECT: u32 = 2;
+
+/// How long a node is reported as duplicated after two processes were last seen
+/// using its identifier.
+pub const DUPLICATE_MEMORY: Duration = Duration::from_secs(60);
+
 /// Time between two synchronisations with one of the other nodes.
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(10);
 

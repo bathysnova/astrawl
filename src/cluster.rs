@@ -6,12 +6,14 @@
 //! is pushed to the others, and a periodic synchronisation repairs the rest.
 
 mod join;
+mod liveness;
 mod peers;
 mod server;
 mod tls;
 mod token;
 
 pub use join::{Joiner, check_name, host_of, join, register};
+pub(crate) use liveness::Health;
 pub use peers::Missing;
 pub(crate) use peers::Peers;
 pub use server::serve;

@@ -1,18 +1,18 @@
 //! A running node: the saved configuration, what is collected from it, and how
 //! it goes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::cluster::{Missing, Peers};
+use crate::cluster::{self, Missing, Peers};
 use crate::collect::{Event, OnEvent, TargetNotification, Timing, describe};
 use crate::config::{Config, Name};
 use crate::output;
-use crate::proto::cluster::Object;
+use crate::proto::cluster::{HeldTarget, Level, Object};
 use crate::reconcile::{Changes, Collector};
 use crate::store::{Store, StoreError};
 use crate::time::now_millis;
@@ -33,6 +33,24 @@ pub struct Collection {
     pub error: Option<String>,
     /// Milliseconds since the Unix epoch of the next attempt, after a failure.
     pub retry_at: Option<u64>,
+    /// The whole state is not only received, but written out.
+    #[serde(skip)]
+    written: bool,
+}
+
+impl Collection {
+    /// How well it does, to compare two nodes collecting the same target.
+    pub(crate) fn level(&self) -> Level {
+        if self.error.is_some() {
+            Level::NotWorking
+        } else if self.synced && self.written {
+            Level::Synced
+        } else if self.synced || self.last_received.is_some() {
+            Level::Receiving
+        } else {
+            Level::NotWorking
+        }
+    }
 }
 
 /// State of the collections of a node.
@@ -50,6 +68,23 @@ struct State {
     store: Store,
     /// None once the node is stopping.
     collector: Option<Collector>,
+    sharing: Sharing,
+    /// Targets this node collects: those it owns, and those it has not handed
+    /// over yet.
+    held: BTreeSet<Name>,
+    /// Targets owned by another node, with its identifier.
+    others: BTreeMap<Name, String>,
+}
+
+/// Whom the targets are shared between.
+#[derive(PartialEq)]
+enum Sharing {
+    /// A node alone collects everything.
+    Alone,
+    /// A starting node collects nothing before it knows who else is there.
+    Waiting,
+    /// The identifiers of the nodes which can own targets.
+    Among(BTreeSet<String>),
 }
 
 /// A node collecting what its configuration says.
@@ -90,7 +125,12 @@ impl Node {
             let _done = done;
             while let Some(item) = received.blocking_recv() {
                 update_collection(&seen, &item.target, &item.subscription_list, |c| {
-                    c.last_received = Some(now_millis());
+                    if item.notification.is_some() {
+                        c.last_received = Some(now_millis());
+                    } else {
+                        // What the output took before is written and flushed.
+                        c.written = c.synced;
+                    }
                 });
                 // `stdout` is the only kind of output so far, so writing once
                 // serves all of them.
@@ -121,15 +161,28 @@ impl Node {
                     }
                 }
                 c.synced = synced;
+                c.written = c.written && synced;
                 c.error = error;
                 c.retry_at = retry_at;
             });
         });
         let collector = Collector::new(Timing::default(), notifications, on_event);
+        // Others which listen may be collecting already.
+        let shared = store
+            .nodes()
+            .any(|(id, member)| id != store.node_id() && !member.address.is_empty());
+        let sharing = if shared {
+            Sharing::Waiting
+        } else {
+            Sharing::Alone
+        };
         let node = Arc::new(Self {
             state: Mutex::new(State {
                 store,
                 collector: Some(collector),
+                sharing,
+                held: BTreeSet::new(),
+                others: BTreeMap::new(),
             }),
             status,
             peers: OnceLock::new(),
@@ -249,6 +302,70 @@ impl Node {
         Ok(())
     }
 
+    /// Shares the targets between the nodes of these identifiers, this one
+    /// included.
+    pub(crate) fn share(&self, nodes: BTreeSet<String>) {
+        let mut state = lock(&self.state);
+        let sharing = Sharing::Among(nodes);
+        if state.sharing != sharing {
+            state.sharing = sharing;
+            self.reconcile(&mut state);
+        }
+    }
+
+    /// The targets this node collects for another one to take over, by the
+    /// identifier of that one.
+    pub(crate) fn to_hand_over(&self) -> BTreeMap<String, Vec<HeldTarget>> {
+        let state = lock(&self.state);
+        let status = lock(&self.status);
+        let mut wanted = BTreeMap::<_, Vec<_>>::new();
+        for name in &state.held {
+            let Some(owner) = state.others.get(name) else {
+                continue;
+            };
+            let lists = status.targets.get(name).into_iter().flatten();
+            let lists = lists
+                .map(|(list, collection)| (list.clone(), collection.level().into()))
+                .collect();
+            wanted.entry(owner.clone()).or_default().push(HeldTarget {
+                name: name.clone(),
+                lists,
+            });
+        }
+        wanted
+    }
+
+    /// Whether another node may stop collecting a target it holds this way: this
+    /// one owns it, and collects it at least as well.
+    pub(crate) fn takes_over(&self, held: &HeldTarget) -> bool {
+        let state = lock(&self.state);
+        let name = &held.name;
+        if state.collector.is_none()
+            || !state.held.contains(name)
+            || state.others.contains_key(name)
+        {
+            return false;
+        }
+        let status = lock(&self.status);
+        let lists = status.targets.get(name);
+        held.lists.iter().all(|(list, &level)| {
+            let mine = lists.and_then(|lists| lists.get(list));
+            mine.map_or(Level::NotWorking, Collection::level) as i32 >= level
+        })
+    }
+
+    /// Stops collecting targets another node took over.
+    pub(crate) fn release(&self, targets: &[Name]) {
+        let mut state = lock(&self.state);
+        for name in targets {
+            // It may have become ours again meanwhile.
+            if state.others.contains_key(name) {
+                state.held.remove(name);
+            }
+        }
+        self.reconcile(&mut state);
+    }
+
     /// The current configuration, secrets included.
     pub fn config(&self) -> Arc<Config> {
         lock(&self.state).store.snapshot()
@@ -283,16 +400,40 @@ impl Node {
     fn reconcile(&self, state: &mut State) {
         // Held while collections start, so that their first news is not lost.
         let mut status = lock(&self.status);
-        let State { store, collector } = state;
+        let State {
+            store,
+            collector,
+            sharing,
+            held,
+            others,
+        } = state;
         let Some(collector) = collector else {
             return;
         };
+        let targets = &store.config().targets;
+        others.clear();
+        match sharing {
+            Sharing::Alone => held.extend(targets.keys().cloned()),
+            Sharing::Waiting => held.clear(),
+            Sharing::Among(nodes) => {
+                held.retain(|name| targets.contains_key(name));
+                let owners = cluster::owners(targets.keys().map(String::as_str), nodes);
+                for (name, owner) in owners {
+                    if owner == store.node_id() {
+                        held.insert(name.to_owned());
+                    } else {
+                        others.insert(name.to_owned(), owner.to_owned());
+                    }
+                }
+            }
+        }
         let Changes {
             started,
             stopped,
             invalid,
             conflicts,
-        } = collector.apply(store.config());
+        } = collector.apply_where(store.config(), |name| held.contains(name));
+        collector.yield_to_others(|name| others.contains_key(name));
         for (target, list) in stopped {
             if let Some(lists) = status.targets.get_mut(&target) {
                 lists.remove(&list);

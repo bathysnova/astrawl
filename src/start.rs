@@ -182,7 +182,7 @@ pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
     let config = node.config();
     let invalid = node.status().invalid.len();
     eprintln!(
-        "{} targets, {invalid} of them not collected (see astrawl status)",
+        "{} targets configured, {invalid} of them invalid (see astrawl status)",
         config.targets.len()
     );
 

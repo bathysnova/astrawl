@@ -98,7 +98,12 @@ impl Running {
     }
 
     async fn next(&mut self) -> TargetNotification {
-        receive(&mut self.notifications).await
+        loop {
+            let item = receive(&mut self.notifications).await;
+            if item.notification.is_some() {
+                return item;
+            }
+        }
     }
 
     /// Waits until the list sends something with these outputs.
@@ -347,7 +352,8 @@ async fn a_lower_retry_max_applies_to_the_wait_in_progress() {
 
 /// The number of each sample the fake target sent.
 fn number(item: &TargetNotification) -> u64 {
-    let value = item.notification.update[0].val.as_ref();
+    let notification = item.notification.as_ref().expect("data");
+    let value = notification.update[0].val.as_ref();
     match value.and_then(|v| v.value.as_ref()) {
         Some(typed_value::Value::UintVal(number)) => *number,
         other => panic!("not a sample: {other:?}"),
@@ -368,7 +374,10 @@ async fn a_released_list_hands_over_what_it_received() {
     let mut numbers = Vec::new();
     soon(async {
         while let Some(item) = notifications.recv().await {
-            numbers.push(number(&item));
+            // Not the mark of the end of the initial state.
+            if item.notification.is_some() {
+                numbers.push(number(&item));
+            }
         }
     })
     .await;
@@ -445,4 +454,21 @@ async fn a_stopping_node_writes_everything_it_received() {
         .collect();
     assert!(numbers.len() >= 10, "{numbers:?}");
     assert_eq!(numbers, (0..numbers.len() as u64).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_stopped_collection_ends_its_call_on_the_target() {
+    let mut tap = start(|_| {}).await;
+    tap.expect_data("system", &["stdout"]).await;
+    assert_eq!(tap.fake.sessions(), 1);
+
+    tap.config.targets.clear();
+    tap.apply();
+
+    soon(async {
+        while tap.fake.sessions() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
 }

@@ -24,8 +24,8 @@ use crate::node::Node;
 use crate::proto::cluster::cluster_server::{Cluster, ClusterServer};
 use crate::proto::cluster::joining_server::{Joining, JoiningServer};
 use crate::proto::cluster::{
-    JoinRequest, JoinResponse, PingRequest, PingResponse, PushRequest, PushResponse, SyncRequest,
-    SyncResponse,
+    HandoverRequest, HandoverResponse, JoinRequest, JoinResponse, PingRequest, PingResponse,
+    PushRequest, PushResponse, SyncRequest, SyncResponse,
 };
 use crate::store::StoreError;
 use crate::time::now_millis;
@@ -199,6 +199,16 @@ impl Cluster for Members {
             Ok::<_, StoreError>(answer)
         });
         Ok(Response::new(answer.map_err(internal)?))
+    }
+
+    async fn handover(
+        &self,
+        request: Request<HandoverRequest>,
+    ) -> Result<Response<HandoverResponse>, Status> {
+        let targets = request.into_inner().targets.into_iter();
+        let taken = targets.filter(|target| self.0.takes_over(target));
+        let accepted = taken.map(|target| target.name).collect();
+        Ok(Response::new(HandoverResponse { accepted }))
     }
 
     async fn ping(&self, request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {

@@ -8,6 +8,7 @@
 mod join;
 mod liveness;
 mod peers;
+mod placement;
 mod server;
 mod tls;
 mod token;
@@ -16,6 +17,7 @@ pub use join::{Joiner, check_name, host_of, join, register};
 pub(crate) use liveness::Health;
 pub use peers::Missing;
 pub(crate) use peers::Peers;
+pub(crate) use placement::owners;
 pub use server::serve;
 pub use token::JoinToken;
 pub(crate) use token::hex;

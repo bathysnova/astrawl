@@ -238,10 +238,14 @@ async fn a_node_which_was_away_is_reported_and_catches_up() {
     assert_eq!(status, StatusCode::OK);
     wait_until(&second, "/v1/outputs/meanwhile", true).await;
     wait_until(&second, "/v1/outputs/before", false).await;
-    // Waited for again, once a ping got an answer.
-    wait_state(&first, "second", "alive").await;
-    let body = add_output(&first, "after").await;
-    assert_eq!(body.get("missing"), None, "{body}");
+    // Waited for again, once a call reached it: it can be seen alive just
+    // before.
+    soon(async {
+        while add_output(&first, "after").await.get("missing").is_some() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
 }
 
 #[tokio::test]

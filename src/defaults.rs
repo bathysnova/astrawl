@@ -128,6 +128,22 @@ pub const PING_FAILURES_TO_RECONNECT: u32 = 2;
 /// using its identifier.
 pub const DUPLICATE_MEMORY: Duration = Duration::from_secs(60);
 
+/// Time between two questions about the targets to hand over.
+pub const HANDOVER_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long the new owner of a target must have collected it as well as the old
+/// one before this one stops: changes from just before may still be on their way.
+pub const HANDOVER_OVERLAP: Duration = Duration::from_secs(1);
+
+/// Shortest delay before a node reconnects to a target another node owns: it
+/// asks that node first, or the two would close each other's session in turn on a
+/// device which accepts only one.
+pub const HANDOVER_RETRY: Duration = Duration::from_secs(2);
+
+/// Time a starting node waits at most to hear from the others before collecting:
+/// it would otherwise believe itself alone.
+pub const STARTUP_WAIT: Duration = Duration::from_secs(3);
+
 /// Time between two synchronisations with one of the other nodes.
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(10);
 

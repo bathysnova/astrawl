@@ -20,17 +20,20 @@ use crate::proto::gnmi::{Encoding, Path, PathElem, Update, typed_value::Value as
 /// `origin` when the device sets them. Updates carry `value`, deletions carry
 /// `"deleted": true`.
 pub fn write_json(out: &mut impl io::Write, item: &TargetNotification) -> io::Result<()> {
-    let notification = &item.notification;
+    let Some(notification) = &item.notification else {
+        return Ok(());
+    };
     let prefix = notification.prefix.as_ref();
 
     for deleted in &notification.delete {
-        write_line(out, item, prefix, deleted, None)?;
+        write_line(out, item, notification.timestamp, prefix, deleted, None)?;
     }
     for update in &notification.update {
         let Some(updated) = &update.path else {
             continue;
         };
-        write_line(out, item, prefix, updated, Some(update_value(update)))?;
+        let value = Some(update_value(update));
+        write_line(out, item, notification.timestamp, prefix, updated, value)?;
     }
     out.flush()
 }
@@ -57,6 +60,7 @@ struct Line<'a> {
 fn write_line(
     out: &mut impl io::Write,
     item: &TargetNotification,
+    timestamp: i64,
     prefix: Option<&Path>,
     path: &Path,
     value: Option<Value>,
@@ -74,7 +78,7 @@ fn write_line(
     let line = Line {
         source: &item.target,
         subscription_list: &item.subscription_list,
-        timestamp: item.notification.timestamp,
+        timestamp,
         target: prefix.map(|p| p.target.as_str()).filter(|t| !t.is_empty()),
         origin,
         path: path::format(elems.iter().map(|e| e.as_ref())),
@@ -168,7 +172,7 @@ mod tests {
             target: "t".to_owned(),
             subscription_list: "s".to_owned(),
             outputs: Arc::new(BTreeSet::new()),
-            notification,
+            notification: Some(notification),
         };
         let mut out = Vec::new();
         write_json(&mut out, &item).unwrap();

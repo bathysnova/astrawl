@@ -102,7 +102,8 @@ pub async fn attempt(target: ResolvedTarget) -> (Vec<TargetNotification>, Result
 
 /// The sample number carried by a notification of the fake target.
 pub fn number(item: &TargetNotification) -> u64 {
-    match item.notification.update[0].val.as_ref().unwrap().value {
+    let notification = item.notification.as_ref().expect("data");
+    match notification.update[0].val.as_ref().unwrap().value {
         Some(typed_value::Value::UintVal(number)) => number,
         ref other => panic!("unexpected value {other:?}"),
     }

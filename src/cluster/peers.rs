@@ -1,7 +1,7 @@
 //! The other nodes, seen from this one: writes are pushed to them at once, and
 //! a periodic synchronisation repairs whatever a push missed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -19,7 +19,9 @@ use crate::collect::describe;
 use crate::defaults;
 use crate::node::{Node, lock};
 use crate::proto::cluster::cluster_client::ClusterClient;
-use crate::proto::cluster::{Object, PingRequest, PingResponse, PushRequest, SyncRequest};
+use crate::proto::cluster::{
+    HandoverRequest, HeldTarget, Level, Object, PingRequest, PingResponse, PushRequest, SyncRequest,
+};
 use crate::store::Store;
 use crate::time::now_millis;
 
@@ -464,8 +466,90 @@ impl Peers {
         }
     }
 
-    /// Keeps up with the other nodes until dropped.
+    /// Asks the owner which of these targets it took over.
+    async fn ask_to_take(&self, owner: &Peer, targets: Vec<HeldTarget>) -> Vec<String> {
+        let Ok(mut client) = self.client(owner) else {
+            return Vec::new();
+        };
+        let call = client.handover(HandoverRequest { targets });
+        // A failure is told by the pings: the question is asked again.
+        let answer = timeout(defaults::PING_TIMEOUT, call).await;
+        answer
+            .ok()
+            .and_then(Result::ok)
+            .map_or_else(Vec::new, |answer| answer.into_inner().accepted)
+    }
+
+    /// Tells the node which others can own targets, and hands over to them what
+    /// this one no longer owns.
+    async fn share_targets(&self) {
+        let started = Instant::now();
+        let mut settled = false;
+        // Since when the owner of each target has been collecting it well enough.
+        let mut taken = HashMap::<String, (String, Instant)>::new();
+        let mut ticks = interval(defaults::HANDOVER_INTERVAL);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            let peers = self.callable();
+            let health: Vec<_> = peers.iter().map(|p| self.health(&p.id).0).collect();
+            settled = settled
+                || started.elapsed() >= defaults::STARTUP_WAIT
+                || !health.contains(&Health::Unknown);
+            let Some(node) = self.node.upgrade() else {
+                return;
+            };
+            if !settled {
+                continue;
+            }
+            let alive = peers.iter().zip(&health);
+            let alive = alive.filter(|(_, health)| **health == Health::Alive);
+            let mut nodes: BTreeSet<_> = alive.map(|(peer, _)| peer.id.clone()).collect();
+            nodes.insert(self.id.clone());
+            node.share(nodes);
+            let wanted = node.to_hand_over();
+            drop(node);
+
+            let mut release = Vec::new();
+            let mut still = HashMap::new();
+            for (owner, targets) in wanted {
+                let Some(peer) = peers.iter().find(|peer| peer.id == owner) else {
+                    continue;
+                };
+                // Nothing is lost by stopping what does not work anyway.
+                let idle: HashSet<_> = targets
+                    .iter()
+                    .filter(|t| t.lists.values().all(|&l| l == Level::NotWorking as i32))
+                    .map(|t| t.name.clone())
+                    .collect();
+                for name in self.ask_to_take(peer, targets).await {
+                    let since = match taken.get(&name) {
+                        Some((before, since)) if *before == owner => *since,
+                        _ => Instant::now(),
+                    };
+                    if idle.contains(&name) || since.elapsed() >= defaults::HANDOVER_OVERLAP {
+                        release.push(name);
+                    } else {
+                        still.insert(name, (owner.clone(), since));
+                    }
+                }
+            }
+            // Refused or unanswered: the overlap starts over.
+            taken = still;
+            if !release.is_empty()
+                && let Some(node) = self.node.upgrade()
+            {
+                node.release(&release);
+            }
+        }
+    }
+
+    /// Keeps up with the other nodes and shares the targets until dropped.
     pub(super) async fn run(self: Arc<Self>) {
-        tokio::join!(self.ping_all(), self.synchronise_in_turn());
+        tokio::join!(
+            self.ping_all(),
+            self.synchronise_in_turn(),
+            self.share_targets()
+        );
     }
 }

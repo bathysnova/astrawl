@@ -4,8 +4,7 @@ A clustered gNMI collector written in Rust.
 
 > **Status: alpha, under construction.** Nodes collect from targets, are
 > configured through their REST API or the command line, and can form a cluster
-> which shares its configuration. Targets are not yet split between nodes: **each
-> node collects all of them**.
+> which shares its configuration and splits the targets between its nodes.
 
 ## Goals
 

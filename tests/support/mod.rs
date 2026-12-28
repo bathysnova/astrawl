@@ -115,6 +115,7 @@ impl FakeTarget {
         let addr = listener.local_addr().expect("fake target address");
         let service = Service {
             require_credentials,
+            session_limit: Arc::new(AtomicUsize::new(usize::MAX)),
             ..Default::default()
         };
         let served = GNmiServer::new(service.clone());
@@ -164,6 +165,21 @@ impl FakeTarget {
         self.service.revoked.store(true, Ordering::SeqCst);
     }
 
+    /// Calls open now.
+    pub fn sessions(&self) -> usize {
+        self.service.sessions.load(Ordering::SeqCst)
+    }
+
+    /// From now on, a new call ends those already open, as some devices do.
+    pub fn keep_newest_session_only(&self) {
+        self.service.newest_only.store(true, Ordering::SeqCst);
+    }
+
+    /// Refuses further calls once this many are open, as devices do.
+    pub fn limit_sessions(&self, limit: usize) {
+        self.service.session_limit.store(limit, Ordering::SeqCst);
+    }
+
     /// Makes every `ON_CHANGE` subscription send its next sample.
     pub fn change(&self) {
         self.service.changes.send_replace(());
@@ -198,6 +214,12 @@ struct Service {
     refused: Arc<AtomicUsize>,
     revoked: Arc<AtomicBool>,
     require_credentials: bool,
+    /// Calls open now, and how many are accepted at once.
+    sessions: Arc<AtomicUsize>,
+    session_limit: Arc<AtomicUsize>,
+    /// When set, a call ends the previous one for the same target.
+    newest_only: Arc<AtomicBool>,
+    newest: watch::Sender<u64>,
 }
 
 type Responses = mpsc::Sender<Result<SubscribeResponse, Status>>;
@@ -265,6 +287,16 @@ impl GNmi for Service {
             return Err(Status::unimplemented("POLL mode is not supported"));
         }
 
+        if self.sessions.load(Ordering::SeqCst) >= self.session_limit.load(Ordering::SeqCst) {
+            return Err(Status::resource_exhausted("too many sessions"));
+        }
+        self.sessions.fetch_add(1, Ordering::SeqCst);
+        let sessions = self.sessions.clone();
+        let newest_only = self.newest_only.load(Ordering::SeqCst);
+        if newest_only {
+            self.newest.send_modify(|call| *call += 1);
+        }
+        let mut newer = self.newest.subscribe();
         self.requests.lock().unwrap().push(list.clone());
         let muted = self.muted.subscribe();
         let changes = self.changes.subscribe();
@@ -276,7 +308,14 @@ impl GNmi for Service {
                     let _ = responses.send(Err(status)).await;
                 }
                 () = publish(&list, &responses, muted, changes) => {}
+                _ = newer.changed(), if newest_only => {
+                    let status = Status::aborted("replaced by a newer session");
+                    let _ = responses.send(Err(status)).await;
+                }
+                // The client may leave while nothing is sent.
+                () = responses.closed() => {}
             }
+            sessions.fetch_sub(1, Ordering::SeqCst);
         });
         Ok(Response::new(ReceiverStream::new(stream)))
     }

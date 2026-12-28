@@ -7,9 +7,10 @@ Status: proposal, partly implemented.
 | 3 Transport, 4 Identity and security, 6 Replication | Done |
 | 8.3 Normal stop | Done |
 | 5 Membership | Done |
-| 7 Placement, 8.2 Drain, 9 Rolling upgrades | Planned |
+| 7.1 Placement, 7.2 Handover | Done |
+| 7.3 Failures | Done, not every line has its own test |
+| 7.4 Stability delay, 8.2 Drain, 9 Rolling upgrades | Planned |
 
-Until placement is done, every node collects every target.
 
 A cluster is a set of Astrawl nodes sharing one configuration and dividing the
 targets among themselves. There is no leader, no quorum and no external service.
@@ -463,12 +464,11 @@ Two rules on every node:
 | `NOT_WORKING` | No session, or it failed |
 | `RECEIVING` | Data arrives, but the target has not announced the end of its initial state |
 | `SYNCED` | It has (`sync_response`), **and what came before is written to the outputs** |
-| `SAMPLED` | Only for periodic `SAMPLE` lists: `SYNCED`, and data was received |
 
 The holder asks the owner twice a second, for all the targets concerned at once:
 
 ```
-Handover { target: leaf1, lists: { ifaces: SAMPLED, bgp: NOT_WORKING } }
+Handover { target: leaf1, lists: { ifaces: SYNCED, bgp: NOT_WORKING } }
 ```
 
 The owner accepts a target if it also considers itself the owner, and if each of
@@ -488,8 +488,6 @@ Why each precaution:
   therefore goes through the same queue as the data.
 - **1 s of overlap**: changes from just before the synchronization may still be on
   their way to the old holder, and only it receives the intermediate values.
-- **`SAMPLED`**: with `updates_only`, the target announces the end at once, and the
-  first sample only comes one interval later. Stopping before would skip one.
 - **Reading to the end**: what waits in the buffers is lost otherwise
   ([section 8.1](#81-what-was-lost-before-step-1)).
 
@@ -498,9 +496,14 @@ What each mode gets, from a target which follows the gNMI specification:
 | Mode | During a handover |
 |---|---|
 | `ON_CHANGE` | No change lost. The current state is sent again by the new session |
-| `SAMPLE` | Never more than one interval between two samples. The phase shifts, as each session has its own |
+| `SAMPLE` | Never more than one interval between two samples, except with `updates_only` (see below). The phase shifts, as each session has its own |
 | `TARGET_DEFINED` | As above, depending on what the target chooses for each path |
 | `ONCE` | Runs again on the new owner: repeated, not lost |
+
+**Accepted gap**: with `updates_only`, the target announces the end of its initial
+state at once, and the first sample only comes one interval later. The holder may
+have stopped before, which skips one sample. A fourth level, "data received", would
+close it and can be added without breaking the messages.
 
 Data is thus delivered **at least once**. Consumers can recognize repeated changes
 by source, path and device timestamp. Samples of two sessions are different
@@ -524,6 +527,10 @@ Everything else follows from the two rules:
 
 3. **A holder whose session fails asks the owner before connecting again.** Without
    it, the two nodes would close each other's session in turn.
+
+This is done by waiting 2 s at least before reconnecting to a target another node
+owns, which leaves time for several questions. Until the holder learns that the
+other node is there, about 1.5 s at most, such a device sees the two take turns.
 
 The question is stateless and can be repeated: nothing is left to clean up when a
 node dies in the middle.
@@ -860,11 +867,11 @@ prototype.
 | 2. Join | Cluster port, node table, tokens, `Join` | A node joins and holds the same objects; every refusal of 4.3 and 4.5 is tested |
 | 3. Replication (done) | Clock, `Push`, `Sync`, `missing`, `api-token rotate` | A write is everywhere within 1 s, and after a partition; a token works on any node |
 | 4. Membership (done) | `Ping`, liveness, digest, `node list` with states | Death, return and removal are seen; two halves heal; one cut link declares nobody dead; a cut in one direction creates no gap |
-| 5. Placement | Owners, `Handover`, stability delay, cluster status | Every line of the tables of 7.2 and 7.3 is tested |
+| 5. Placement | Owners and `Handover` (done); stability delay and cluster status | Every line of the tables of 7.2 and 7.3 is tested |
 | 6. Drain | `drain`, handover on `SIGTERM` | A rolling upgrade of 3 nodes loses no change and no sample, with `drain`, and with `SIGTERM` alone when it has the time |
 | 7. Release | Image, user documentation, test at the size of section 13 | |
 
-Until step 5, every node collects everything: no release before it.
+No release before step 5 is complete.
 
 Changes to existing code stay limited: `Store` gains `merge` next to `update`,
 `Collector::apply` takes the set of targets to collect, `Node` calls placement

@@ -7,12 +7,13 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
-use tokio_stream::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 use tonic::transport::Channel;
 
@@ -40,8 +41,9 @@ pub struct TargetNotification {
     pub subscription_list: Name,
     /// Outputs of that subscription list.
     pub outputs: Arc<BTreeSet<Name>>,
-    /// The data, as received.
-    pub notification: Notification,
+    /// The data, as received. Without any, marks that the whole initial state of
+    /// the target came before.
+    pub notification: Option<Notification>,
 }
 
 /// How fast failures are detected and retried.
@@ -311,6 +313,8 @@ pub(crate) struct Session {
     pub(crate) login: Login,
     /// Longest delay before reconnecting, which can change at any time.
     pub(crate) retry_max: watch::Receiver<Duration>,
+    /// Set while another node owns the target.
+    pub(crate) yielding: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -325,6 +329,7 @@ impl Session {
             connection: Arc::new(Connection::from(target)),
             login: Login::default(),
             retry_max: longest,
+            yielding: Arc::default(),
         };
         Ok((session, retry_max))
     }
@@ -340,6 +345,8 @@ pub(crate) struct Call {
     notifications: mpsc::Sender<TargetNotification>,
     /// Closed to ask the call to finish.
     stop: watch::Receiver<()>,
+    /// Whether to queue a mark at the end of the initial state.
+    marks: bool,
 }
 
 impl Call {
@@ -362,8 +369,16 @@ impl Call {
             timing,
             notifications,
             stop,
+            marks: false,
         };
         (call, sender)
+    }
+
+    /// Also queues a [`TargetNotification`] without data once the whole initial
+    /// state is queued, for a reader which must know when it has it all.
+    pub(crate) fn marking(mut self) -> Self {
+        self.marks = true;
+        self
     }
 
     /// Attempts until success, or once without `on_event`.
@@ -398,6 +413,9 @@ impl Call {
                 backoff.saturate();
             }
             let mut delay = backoff.delay();
+            if self.session.yielding.load(Ordering::SeqCst) {
+                delay = delay.max(defaults::HANDOVER_RETRY);
+            }
             if code == Some(Code::Unauthenticated)
                 && let Credential::Refused { until, .. } = &*self.session.login.lock().await
             {
@@ -458,11 +476,13 @@ impl Call {
         let mut client = GNmiClient::new(self.session.channel.clone())
             .max_decoding_message_size(defaults::MAX_MESSAGE_SIZE);
 
-        // The request side stays open: some targets treat its end as a
-        // cancellation.
-        let requests =
-            tokio_stream::once(request(connection.encoding, list)).chain(tokio_stream::pending());
-        let mut call = tonic::Request::new(requests);
+        // The request side stays open as long as this attempt, as some targets
+        // treat its end as a cancellation. It must end with it: the call would
+        // otherwise stay open on the target.
+        let (open, requests) = mpsc::channel(1);
+        // Cannot fail: the channel is empty.
+        let _ = open.try_send(request(connection.encoding, list));
+        let mut call = tonic::Request::new(ReceiverStream::new(requests));
         let mut login = None;
         if let Some(credentials) = &connection.credentials {
             connect::authenticate(call.metadata_mut(), credentials)
@@ -514,11 +534,15 @@ impl Call {
             #[allow(deprecated)] // Older devices report errors in the stream.
             match response.response {
                 Some(subscribe_response::Response::Update(notification)) => {
-                    self.queue(notification).await?;
+                    self.queue(Some(notification)).await?;
                 }
                 Some(subscribe_response::Response::SyncResponse(_)) => {
                     if let Some(on_event) = on_event {
                         self.tell(on_event, Event::Synced);
+                    }
+                    // Through the same queue: whoever reads it has all the state.
+                    if self.marks {
+                        self.queue(None).await?;
                     }
                     if list.mode == Mode::Once {
                         return Ok(());
@@ -541,13 +565,13 @@ impl Call {
                 break;
             };
             if let Some(subscribe_response::Response::Update(notification)) = response.response {
-                self.queue(notification).await?;
+                self.queue(Some(notification)).await?;
             }
         }
         Ok(())
     }
 
-    async fn queue(&self, notification: Notification) -> Result<(), CollectError> {
+    async fn queue(&self, notification: Option<Notification>) -> Result<(), CollectError> {
         let item = TargetNotification {
             target: self.session.connection.name.clone(),
             subscription_list: self.list.name.clone(),

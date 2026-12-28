@@ -33,9 +33,9 @@ complete it where something was missing. All of them were accepted since.
 | 3 | Being signed by the CA admits a node | It must also be in the replicated node table | Every node holds the CA key: a signature alone proves little, and `node remove` would be worth nothing |
 | 4 | Tombstones are purged | They are kept in v1 | [Section 6.4](#64-tombstones) |
 | 5 | A returning node is stable for a while before it gets targets | Only after a crash, not after a clean stop or a healed partition | [Section 7.4](#74-stability-delay) |
-| 6 | `foca` handles membership | `foca`, plus a loop looking for absent nodes | On its own, a two-node cluster never heals ([section 5](#5-membership)) |
-| 7 | Death declared in about 5 s | About 5 s typically, up to 10 s | Prototyped ([section 5](#5-membership)) |
-| 8 | (nothing) | A death is checked with a direct call | The prototype showed healthy nodes declared dead after a partition |
+| 6 | `foca` handles membership | Every node pings every other one | As fast or faster in the prototypes, with half the code and no new crate ([section 5](#5-membership)) |
+| 7 | Death declared in about 5 s | About 4 s | Prototyped ([section 5](#5-membership)) |
+| 8 | (nothing) | Only proofs of life are spread, never deaths | A node coming back from a partition cannot get healthy ones declared dead |
 | 9 | (nothing) | The cluster port is closed until asked for | A single node should not expose anything |
 | 10 | The old owner stops once the new one is `synced` | It also reads what it already received, and writes it out, first | Otherwise data is lost ([section 8](#8-draining-and-stopping)) |
 
@@ -49,7 +49,7 @@ complete it where something was missing. All of them were accepted since.
    +-----------------+------------------+
                      | snapshot
    +-----------------v------------------+
-   | Placement  (config, alive nodes)   |<--- Gossip --------> other nodes
+   | Placement  (config, alive nodes)   |<--- Ping ----------> other nodes
    |            -> owner of each target |
    +-----------------+------------------+
                      | owned + still held
@@ -69,7 +69,7 @@ Three mechanisms, independent of each other:
 | Term | Meaning |
 |------|---------|
 | known | In the node table: joined, not removed |
-| alive | Known, and not declared dead by the membership protocol |
+| alive | Known, and recently proved alive ([section 5](#5-membership)) |
 | eligible | Alive and not drained: can own targets |
 | owner | The eligible node placement gives a target to |
 | holder | A node collecting a target, whether or not it still owns it |
@@ -77,7 +77,7 @@ Three mechanisms, independent of each other:
 ## 3. Transport
 
 **Decision: gRPC with `tonic` over mutual TLS, on one TCP port, instead of
-`quinn`.** The prototype confirmed that it carries `foca` well.
+`quinn`.** Both membership prototypes ran over it.
 
 | | gRPC (`tonic`) | QUIC (`quinn` 0.11.12) |
 |---|---|---|
@@ -85,12 +85,12 @@ Three mechanisms, independent of each other:
 | Remote denial-of-service advisories in 2026 | 1 in `h2`, which gNMI already exposes us to | 10 in `quinn-proto` |
 | Messages | Protobuf, already compiled by `build.rs`; unknown fields are ignored | To define: framing, codec, compatibility |
 | TLS | `rustls` code already in `connect.rs` and `api/security.rs` | Same `rustls`, another integration |
-| Large gossip packets | No limit | A datagram holds about one MTU, else a stream |
+| Large messages | No limit | A datagram holds about one MTU, else a stream |
 | Lossy links | A lost segment delays the pings behind it | Datagrams are independent |
 | Firewalls | Plain TCP | UDP, sometimes blocked |
 
 QUIC's advantage is real on lossy links. It matters little here: a retransmission
-usually takes a few hundred milliseconds, against 3 s to refute a suspicion. All of
+usually takes a few hundred milliseconds, against 4 s before a death. All of
 these `quinn-proto` advisories are fixed in 0.11.19. But at least one is described
 as open to unauthenticated peers, and others are rated as needing no privilege, on
 a port which must be reachable. That weighs more than datagrams when security
@@ -116,8 +116,7 @@ Details:
   the request timeout alone, the prototype never declared it dead.
 - One lazy connection per peer, probed with HTTP/2 keepalive: one silently lost
   is replaced in a few seconds instead of being reused forever.
-- A node ends up connected to all the others, whatever the transport, since
-  probes pick random members.
+- A node is connected to all the others, since it pings each of them.
 
 ## 4. Identity and security
 
@@ -251,100 +250,74 @@ this necessary: any node must be able to admit another.
 
 ## 5. Membership
 
-`foca` 2.0.0 implements SWIM without any input or output: we carry its packets
-with the `Gossip` call and run its timers.
+Every node calls every other known node each second (`Ping`). Nothing else: no
+leader, no rumor, no new crate.
 
-- Its identity type is `{ node_id, epoch, address }`. `epoch` increases at each
-  start and each time the node is wrongly declared dead. It is saved, so that a
-  clock going back does not make a node lose against its own past.
-- Seeing our own `node_id` with a higher epoch means that the data directory was
-  copied. The node stops with that explanation.
-- Packets are encoded with `serde_json`, each item preceded by its length, by a
-  small implementation of `foca::Codec`. It accepts new fields, unlike the
-  provided `postcard` one, and adds no dependency.
-
-Settings, the same on every node, in `defaults.rs`:
+- A call has 800 ms, connection included. A channel whose call failed is dropped:
+  the next one connects again.
+- A node is **alive** while it was proved so less than 4 s ago, by either:
+  - an answer this node got from it, dated from the question;
+  - another node which answered this one and had itself got an answer from it.
+    Each answer carries how long ago its sender reached each node **itself**, never
+    what it heard from others, so that nothing loops.
+- Otherwise it is **dead**, and placement changes. It is still pinged: two halves
+  of a cluster heal on their own.
+- Ages are durations, so that clocks do not have to agree.
 
 | Setting | Value |
 |---|---|
-| Probe period / direct answer | 1 s / 300 ms |
-| Indirect probes | 3 |
-| Suspicion before death | 3 s |
-| Transmissions of each update | 15 |
-| Gossip | every 200 ms, to 3 nodes |
-| Announcements to dead members, by `foca` | every 2 s, to 3 nodes |
-| Search for absent nodes, by us | every 2 s |
+| Ping period | 1 s |
+| Limit of a call | 800 ms |
+| Dead after no proof of life for | 4 s |
 
-### 5.1 Checking a death
+The settings are the same on every node, in `defaults.rs`.
 
-When `foca` declares a node dead, we call that node directly (`Check`, 500 ms in
-all) before believing it:
+A ping and its answer also carry:
 
-- No answer: it is dead, and placement changes.
-- It answers that it is leaving: same thing.
-- It answers normally: it stays alive for us, but **in doubt**. It is asked again
-  every second, until `foca` sees it alive again or it stops answering.
+- **A digest of the replicated versions.** When the two differ, a `Sync` starts at
+  once, instead of waiting for the periodic one.
+- **Leaving**: the node stops or is draining. Placement ignores it at once.
+- **Heard you were dead**: the answering node had declared the caller dead
+  ([section 7.4](#74-stability-delay)).
+- **An instance number**, new at each start. A node which sees one identifier go
+  back to an earlier instance has two processes using the same data directory: it
+  says so in its logs and status. Their only effect is duplicates.
 
-Why: a node coming back from a partition spreads the deaths it declared meanwhile.
-In the prototype, healthy nodes were then declared dead for up to 2 s: 25 times
-in 4 partitions of 20 nodes. The data would survive, but targets would move for
-nothing. With the check, it did not happen anymore. Once the accused learns of its
-death, it takes a new `epoch` and `foca` recovers by itself.
+### 5.1 What was measured
 
-Asking again is needed, although the prototype does not do it: `foca` reports a
-death once. If the node really died just after answering, nothing would tell us,
-and nobody would collect its targets.
+Two prototypes over `tonic` and mutual TLS, one process per node, on one machine:
+the design above, and `foca` 2.0.0 (SWIM) with a direct call to check each death,
+which was the first choice. Same scenarios, 5 runs each. Median time until the
+last node knows, with 20 nodes, and in brackets when 5 % of calls are not sent:
 
-### 5.2 What was measured
+| Failure | Ping | `foca` |
+|---|---|---|
+| Killed | 4.0 s (4.0) | 4.8 s (5.2) |
+| Frozen (`SIGSTOP`) | 3.9 s (3.9) | 6.7 s (5.7) |
+| One node cut off | 4.0 s (3.8) | 4.9 s (4.7) |
+| Cut in two halves | 4.1 s (4.1) | 10.2 s (9.4) |
+| Only one link cut | nobody declared dead | same |
 
-**Prototype**: `foca` 2.0.0 over `tonic` and mutual TLS, one process per node, on
-one machine, 3 and 20 nodes, with the settings above. "Detection" is when the last
-node knows.
+The worst detection with `Ping` was 4.1 s. A returning node was seen again in about
+1 s. No healthy node was declared dead by `Ping`, nor during 20 minutes with 20
+nodes on a saturated machine.
 
-| Failure | Detection: median | Worst | Return | Wrong deaths |
-|---|---|---|---|---|
-| Killed | 4.6 to 5.0 s | 5.9 s | 2 s at most | 0 |
-| Frozen (`SIGSTOP`), with the check | 5.3 to 6.6 s | 7.8 s | immediate | 0 |
-| One node cut off, no check | 4.8 to 5.5 s | | 1 to 3 s | 4 (3 nodes), 25 (20 nodes) |
-| Cut in two halves, no check | 5.8 to 9.3 s | | 1 s | 2 (3 nodes), 0 (20 nodes) |
-| Both cuts, with the check | 4.8 to 9.6 s | 10.3 s | 5 s at most | 0 |
+What it costs, per node at rest:
 
-**Simulation**: the real `foca`, without the check, with simulated time and 0.5 to
-5 ms of latency. It covers more nodes and packet loss.
+| Nodes | Ping: CPU (share of a core), memory | `foca` |
+|---|---|---|
+| 20 | 1.3 %, 10 MB | 0.25 %, 10 MB |
+| 50 | 2.1 %, 13 MB | 0.30 %, 7 MB |
+| 100 | 2.1 %, 14 MB | 0.32 %, 7 MB |
 
-| Nodes | Death: median | 95 % | Worst | Healing: median | Worst |
-|---|---|---|---|---|---|
-| 2 | 4.5 s | 4.9 s | 5.0 s | 3.2 s | 4.0 s |
-| 3 | 4.7 s | 5.7 s | 6.0 s | 2.0 s | 3.9 s |
-| 10 | 4.9 s | 6.8 s | 8.9 s | 3.4 s | 11.5 s |
-| 50 | 5.2 s | 8.3 s | 9.0 s | 4.7 s | 6.1 s |
-| 100 | 5.4 s | 8.3 s | 8.7 s | 6.4 s | 7.1 s |
+Calls in the whole cluster grow with the square of its size: 100 nodes make about
+10,000 a second. Nothing was measured beyond.
 
-300 runs up to 10 nodes and 40 above; a quarter of that for healing. Nobody was
-wrongly declared dead while a node was down, even when losing 5 % of packets with
-10 or 50 nodes. Wrong deaths after a healing were not counted, which is why the
-simulation missed what the prototype found.
+Part of the gap in detection times comes from the settings: those of `foca` were
+not tuned further. It is the simplicity which decided.
 
-Neither covers a real network.
-
-Lessons:
-
-- **`foca` stops all its timers when it sees no other member.** Two nodes
-  separated for a few seconds would stay so forever. Hence our own loop: every
-  2 s, a node contacts one known node which is not alive, synchronizes with it,
-  then announces itself.
-- With the number of transmissions `foca` suggests for the cluster size, some
-  nodes learned of a death only after 17 to 20 s. With 10 or more, that
-  disappeared.
-- After being frozen, `foca` reports `IncompleteProbeCycle`. The next probe is
-  scheduled anyway: it is logged, and nothing else.
-
-The suspicion stays at 3 s: the check removes the wrong deaths seen so far, and
-2 s would only save one second out of five.
-
-`foca` does not measure its own node's slowness (as Lifeguard does in
-HashiCorp's `memberlist`): a starved node can accuse others wrongly. The check
-covers this too, as long as the accused answers within 500 ms.
+Neither prototype covers a real network, a cut in one direction only, nor the
+digest, leaving and instance fields.
 
 ## 6. Replication
 
@@ -387,10 +360,10 @@ for good.
   peer, a task keeps the set of objects still to send and sends their latest
   value, so that a burst of writes becomes a few large messages.
 - **Sync**, every 10 s with one other node in turn, with all of them at start, and
-  at once when an unknown node calls. Random choice and an immediate exchange with
-  a returning node are planned. The two compare a digest (SHA-256 of all keys and versions, sorted). If it
-  differs, the caller sends its list of versions, gets what it lacks, and pushes
-  what the other lacks.
+  at once when an unknown node calls. An immediate one when the digests of a ping
+  differ is planned. The two compare a digest (SHA-256 of all keys and versions,
+  sorted). If it differs, the caller sends its list of versions, gets what it
+  lacks, and pushes what the other lacks.
 
 Merging keeps the highest version of each object, except for nodes, whose
 tombstones are final. It gives the same result whatever the order, repetitions
@@ -556,9 +529,9 @@ push.
 
 | Failure | What happens |
 |---|---|
-| Crash, power loss | Collected elsewhere after the detection (typically 5 s, up to 10 s), plus the time to connect and synchronize |
+| Crash, power loss | Collected elsewhere after the detection (about 4 s), plus the time to connect and synchronize |
 | Quick restart, before detection | The node resumes its targets; nothing moves |
-| Two nodes cannot see each other, others see both | Indirect probes keep both alive; nothing moves |
+| Two nodes cannot see each other, others see both | The others prove each one alive to the other; nothing moves |
 | Output failing on a node | It cannot be trusted with targets: it leaves at once and exits, as a single node does today |
 | Partition | Each side collects **everything**, from what it can reach |
 | Partition heals | Configurations merge, placement is computed again, duplicates stop within a second or so |
@@ -739,8 +712,7 @@ Planned calls:
 
 | Call | Purpose |
 |---|---|
-| `Gossip` | Carries one membership packet |
-| `Check` | Asks a node said to be dead whether it is |
+| `Ping` | Proves a node alive and tells whom it reached ([section 5](#5-membership)) |
 | `Handover` | The holder tells what it collects, the owner answers what it took |
 | `Status` | Collections of a node, for the API of another one |
 
@@ -763,7 +735,6 @@ about 5 MB for 10,000 targets of 500 bytes.
   "name": "node1",
   "key": { "sealed": "..." },
   "certificate": "-----BEGIN CERTIFICATE-----...",
-  "epoch": 1766480000000,
   "clean_stop": true,
   "removed": false
 }
@@ -848,7 +819,7 @@ later.
 
 | Cost | Growth | Comment |
 |---|---|---|
-| Gossip per node | About constant | |
+| Pings per node | Nodes | About 2 % of a core at 100 nodes |
 | Connections per node | Nodes | 100 is nothing |
 | Pushes per write | Nodes | Sent by the node written to |
 | Configuration on each node | Targets | Everything is everywhere |
@@ -858,24 +829,16 @@ later.
 The goal for v1 is **100 nodes and 10,000 targets**, to be verified. The first
 limit should be importing many targets one by one. The remedy is an API call taking
 several objects at once, useful even on a single node. Beyond a few hundred nodes,
-pushes would have to be relayed.
+pushes and pings would have to be relayed.
 
 ## 14. Dependencies
 
-| Crate | Why | Assessment |
-|---|---|---|
-| `foca` 2.0.0 | SWIM: suspicion, refutation and indirect probes are easy to get wrong | About 7,700 lines, tests included. Last release in August 2026. 140,000 downloads in 90 days. One maintainer. MPL-2.0, compatible with our license as long as its files are not modified. No advisory page on RustSec |
-| `rand` 0.10 | `foca` asks for a random generator | Already required by `foca` |
-| `bytes` 1 | In the signature of `foca::Codec` | Already in the tree |
+Membership adds no crate.
 
-Three crates are added in total: `foca`, `rand` and `rand_core`.
-
-Being maintained by one person is the main risk with `foca`. It is acceptable:
-it does no input or output, stays behind one module, and can be kept as it is.
-
-Rejected: `chitchat` (every node watches all the others, and carries state we
-replicate ourselves), `memberlist` (far fewer users), `iroh` (made to cross
-the Internet), `uhlc` (twenty lines replace it), `quinn` ([section 3](#3-transport)).
+Rejected: `foca` ([section 5.1](#51-what-was-measured); it also brought `rand` and
+`bytes`, and has a single maintainer), `chitchat` (carries state we replicate
+ourselves), `memberlist` (far fewer users), `iroh` (made to cross the Internet),
+`uhlc` (twenty lines replace it), `quinn` ([section 3](#3-transport)).
 
 ## 15. Steps
 
@@ -884,12 +847,12 @@ prototype.
 
 | Step | Content | Done when |
 |---|---|---|
-| 0. Prototype | Done, see [section 5.2](#52-what-was-measured) | An endurance run under load is in progress |
+| 0. Prototype | Done, see [section 5.1](#51-what-was-measured) | Done |
 | 1. Clean stop | Collections which finish, `Node::stop`. Useful to a single node, and independent of the rest | Nothing received is lost by a release or a stop, even with a slow output ([8.1](#81-what-was-lost-before-step-1)) |
 | 1b. Identity | CA, `node.json`, format 3, API certificate signed by the CA | A single node works as before; the CLI trusts `ca.crt` |
 | 2. Join | Cluster port, node table, tokens, `Join` | A node joins and holds the same objects; every refusal of 4.3 and 4.5 is tested |
-| 3. Membership | `Gossip`, search for absent nodes, `node list` and `remove` | Death, return and removal are seen; two nodes heal; no wrong death after a partition; a node dying while in doubt is noticed |
-| 4. Replication | Clock, `Push`, `Sync`, `missing`, `api-token rotate`, protocol level | A write is everywhere within 1 s, and after a partition; a token works on any node |
+| 3. Replication (done) | Clock, `Push`, `Sync`, `missing`, `api-token rotate` | A write is everywhere within 1 s, and after a partition; a token works on any node |
+| 4. Membership | `Ping`, liveness, digest, `node list` with states | Death, return and removal are seen; two halves heal; one cut link declares nobody dead; a cut in one direction creates no gap |
 | 5. Placement | Owners, `Handover`, stability delay, cluster status | Every line of the tables of 7.2 and 7.3 is tested |
 | 6. Drain | `drain`, handover on `SIGTERM` | A rolling upgrade of 3 nodes loses no change and no sample, with `drain`, and with `SIGTERM` alone when it has the time |
 | 7. Release | Image, user documentation, test at the size of section 13 | |
@@ -906,8 +869,8 @@ before it, and `api/security.rs` gets its certificate from the CA.
   tests. Merging the same objects in many random orders must always give the same
   result. Fixed placement results are recorded, as changing one by accident would
   split a cluster during an upgrade.
-- **Membership**: `foca` with simulated time and network, as in section 5. Fast
-  and repeatable, with a fixed seed.
+- **Membership**: deciding who is alive is a pure function of the dated proofs,
+  tested with chosen instants.
 - **Cluster**: several nodes in one process, with `FakeTarget`, short delays given
   through a structure like `Timing`, and `tests/support/proxy.rs` extended to cut
   and restore links in one direction or both.
@@ -936,20 +899,16 @@ placement), processors.
 Accepted on 2026-12-23: gRPC, addresses in the token, an isolated node takes every
 target, a start ends a drain, 100 nodes and 10,000 targets as the goal of v1.
 
-Still open:
-
-1. **A target limited to one session during a drain**: wait and tell the operator,
-   or cut by itself after a while? Recommended: wait, as cutting always loses data.
-2. **`--stop-timeout` at 8 s by default?** Recommended: yes. It fits what Docker
-   allows without any setting; the guarantee comes from `node drain`.
-3. **Fixing the stop of a single node first** (step 1)? Recommended: yes, as it
-   loses data today.
+Accepted later: during a drain, wait for a target limited to one session and tell
+the operator; `--stop-timeout` at 8 s by default; fix the stop of a single node
+first.
 
 ## 18. Uncertain
 
 - Neither the prototype nor the simulation ran on a real network.
-- That `tonic` calls stay fast enough for probes while a large `Sync` shares the
-  connection. The prototype did not try it. If not, gossip gets its own.
+- That pings stay under their limit while a large `Sync` shares the connection.
+  The prototype did not try it. If not, pings get their own.
+- A cut in one direction only: each side should at worst collect more, not less.
 - How devices react to two sessions from the same account: accepting, refusing,
   or closing the first. The design handles the three, but the guarantee of
   section 8.4 only holds for the first. To be tried on SR Linux and one other

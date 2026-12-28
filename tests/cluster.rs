@@ -304,6 +304,23 @@ async fn a_connection_lost_without_a_word_is_replaced() {
 }
 
 #[tokio::test]
+async fn stopping_releases_the_data_directory_during_a_synchronisation() {
+    let first = TestNode::start_relayed("first", None).await;
+    let (_, token) = token(&first).await;
+    let second = TestNode::join("second", &token).await;
+    let address = second.cluster_address();
+    let directory = second.stop().await;
+    // The synchronisation a node starts with now never ends.
+    first.relay.as_ref().expect("relayed").freeze();
+
+    let second = TestNode::start_again(directory, &address).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let directory = second.stop().await;
+
+    directory.try_open().expect("still locked");
+}
+
+#[tokio::test]
 async fn a_node_which_answers_is_removed_only_by_force_and_then_stops() {
     let first = TestNode::start_listening("first").await;
     let (_, token) = token(&first).await;

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use serde::Serialize;
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout_at};
 use tonic::transport::Channel;
 use tonic::{Code, Status};
@@ -16,6 +17,7 @@ use crate::defaults;
 use crate::node::{Node, lock};
 use crate::proto::cluster::cluster_client::ClusterClient;
 use crate::proto::cluster::{Object, PushRequest, SyncRequest};
+use crate::store::Store;
 use crate::time::now_millis;
 
 /// A node which did not confirm a write. It gets it at its next synchronisation.
@@ -218,14 +220,22 @@ impl Peers {
         missing
     }
 
+    /// Reads the store of the node, unless it is gone.
+    fn read<T>(&self, read: impl FnOnce(&Store) -> T) -> Option<T> {
+        self.node.upgrade().map(|node| node.read(read))
+    }
+
     /// Exchanges with one node whatever either of them lacks.
+    ///
+    /// The node is not held during the calls: stopping it must release its data
+    /// directory, however long the other one takes to answer.
     async fn synchronise(self: &Arc<Self>, peer: &Peer) -> Result<(), Status> {
-        let Some(node) = self.node.upgrade() else {
+        let mut client = self.client(peer)?;
+        let Some(digest) = self.read(Store::digest) else {
             return Ok(());
         };
-        let mut client = self.client(peer)?;
         let request = |versions| SyncRequest {
-            digest: node.read(|store| store.digest()),
+            digest: digest.clone(),
             now: now_millis(),
             versions,
         };
@@ -241,39 +251,40 @@ impl Peers {
         if answer.same {
             return Ok(());
         }
-        let versions = node.read(|store| store.versions());
+        let Some(versions) = self.read(Store::versions) else {
+            return Ok(());
+        };
         let answer = client.sync(request(versions)).await?.into_inner();
         let failed = |e: String| Status::internal(e);
-        let merged = node.clone();
-        tokio::task::spawn_blocking(move || merged.merge(answer.objects))
+        let Some(node) = self.node.upgrade() else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || node.merge(answer.objects))
             .await
             .map_err(|e| failed(e.to_string()))?
             .map_err(|e| failed(e.to_string()))?;
         if !answer.wanted.is_empty() {
-            let objects = node
-                .read(|store| store.export_keys(&answer.wanted))
-                .map_err(|e| failed(e.to_string()))?;
+            let Some(objects) = self.read(|store| store.export_keys(&answer.wanted)) else {
+                return Ok(());
+            };
+            let objects = objects.map_err(|e| failed(e.to_string()))?;
             client.push(PushRequest { objects }).await?;
         }
         Ok(())
     }
 
     async fn synchronise_all(self: &Arc<Self>) {
-        let calls: Vec<_> = self
-            .callable()
-            .into_iter()
-            .map(|peer| {
-                let peers = self.clone();
-                tokio::spawn(async move {
-                    let synchronised = peers.synchronise(&peer).await;
-                    peers.answered(&peer, synchronised.as_ref().err());
-                })
-            })
-            .collect();
-        for call in calls {
-            // Only fails if the call panicked, which it reports itself.
-            let _ = call.await;
+        // Aborted if this is dropped: nothing goes on once the node stops.
+        let mut calls = JoinSet::new();
+        for peer in self.callable() {
+            let peers = self.clone();
+            calls.spawn(async move {
+                let synchronised = peers.synchronise(&peer).await;
+                peers.answered(&peer, synchronised.as_ref().err());
+            });
         }
+        // Fails only if a call panicked, which it reports itself.
+        while calls.join_next().await.is_some() {}
     }
 
     /// Synchronises with every node at start and when woken, and with one of

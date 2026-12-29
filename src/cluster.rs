@@ -3,7 +3,7 @@
 //!
 //! A node joins by proving it holds a token, after checking that the member
 //! answering belongs to the cluster the token is from. From then on, every write
-//! is pushed to the others, and a periodic synchronisation repairs the rest.
+//! is pushed to the others, and pings reveal what to synchronise.
 
 mod join;
 mod liveness;

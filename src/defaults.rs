@@ -140,6 +140,10 @@ pub const HANDOVER_OVERLAP: Duration = Duration::from_secs(1);
 /// device which accepts only one.
 pub const HANDOVER_RETRY: Duration = Duration::from_secs(2);
 
+/// How long a node which crashed waits before taking targets back, when the others
+/// had declared it dead: one which crashes in a loop would move them each time.
+pub const STABILITY_DELAY: Duration = Duration::from_secs(30);
+
 /// How long every subscription of a target must have failed before a node which
 /// no longer owns it gives it up to an owner which fails too: a brief cut must
 /// not leave it to one which cannot reach it.
@@ -152,6 +156,9 @@ pub const RESYNC_DELAY: Duration = Duration::from_secs(60);
 /// Time a starting node waits at most to hear from the others before collecting:
 /// it would otherwise believe itself alone.
 pub const STARTUP_WAIT: Duration = Duration::from_secs(3);
+
+/// Time the status of the cluster waits for the other nodes to tell theirs.
+pub const STATUS_WAIT: Duration = Duration::from_secs(1);
 
 /// Time a write waits for the other nodes to confirm it.
 pub const PUSH_WAIT: Duration = Duration::from_secs(1);

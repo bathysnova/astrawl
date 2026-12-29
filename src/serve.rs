@@ -10,6 +10,7 @@ use crate::api;
 use crate::cluster;
 use crate::identity::Identity;
 use crate::node::Node;
+use crate::store::Store;
 
 /// Serves the API and, with a listener for them, the other nodes, until
 /// `shutdown` completes.
@@ -36,7 +37,9 @@ pub async fn serve(
         let Some(listener) = members else {
             return Ok(());
         };
-        let served = cluster::serve(listener, identity, node.clone(), stopped()).await;
+        // Only matters to the others: a node alone has no target to take back.
+        let unclean = node.read(Store::mark_running).map_err(io::Error::other)?;
+        let served = cluster::serve(listener, identity, node.clone(), unclean, stopped()).await;
         stopping.send_replace(true);
         served
     };
@@ -63,5 +66,10 @@ pub async fn serve(
     };
     // In this order: the node knows its peers before its API takes writes.
     let (others, clients, asked) = tokio::join!(others, clients, asked);
-    asked.and(others).and(clients)
+    let served = asked.and(others).and(clients);
+    // A failing output is a crash for the others: it may repeat at each start.
+    if served.is_ok() && !node.output_failed() {
+        node.read(Store::mark_stopped).map_err(io::Error::other)?;
+    }
+    served
 }

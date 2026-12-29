@@ -25,15 +25,17 @@ use crate::proto::cluster::cluster_server::{Cluster, ClusterServer};
 use crate::proto::cluster::joining_server::{Joining, JoiningServer};
 use crate::proto::cluster::{
     HandoverRequest, HandoverResponse, JoinRequest, JoinResponse, PingRequest, PingResponse,
-    PushRequest, PushResponse, SyncRequest, SyncResponse,
+    PushRequest, PushResponse, StatusRequest, StatusResponse, SyncRequest, SyncResponse,
 };
 use crate::store::StoreError;
 
 /// Serves the other nodes and keeps up with them until `shutdown` completes.
+/// `unclean` tells that the previous run of the node did not stop cleanly.
 pub async fn serve(
     listener: TcpListener,
     identity: &Identity,
     node: Arc<Node>,
+    unclean: bool,
     shutdown: impl Future<Output = ()> + Send,
 ) -> io::Result<()> {
     let chain = [identity.certificate.as_str(), &identity.authority].concat();
@@ -46,6 +48,7 @@ pub async fn serve(
         identity.key.clone(),
         fingerprint(&authority),
         instance()?,
+        unclean,
     ));
     node.set_peers(peers.clone());
 
@@ -145,6 +148,10 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| Status::internal(e.to_string()))?
 }
 
+fn internal_text(error: &impl std::fmt::Display) -> Status {
+    Status::internal(error.to_string())
+}
+
 fn internal(error: StoreError) -> Status {
     Status::internal(error.to_string())
 }
@@ -200,6 +207,11 @@ impl Cluster for Members {
         let taken = targets.filter(|target| self.0.takes_over(target));
         let accepted = taken.map(|target| target.name).collect();
         Ok(Response::new(HandoverResponse { accepted }))
+    }
+
+    async fn status(&self, _: Request<StatusRequest>) -> Result<Response<StatusResponse>, Status> {
+        let json = serde_json::to_string(&self.0.status()).map_err(|e| internal_text(&e))?;
+        Ok(Response::new(StatusResponse { json }))
     }
 
     async fn ping(&self, request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
@@ -289,9 +301,9 @@ mod tests {
         let served = node.clone();
         let id = member.identity.node_id.clone();
         let identity = member.identity.clone();
-        tokio::spawn(
-            async move { serve(listener, &identity, served, std::future::pending()).await },
-        );
+        tokio::spawn(async move {
+            serve(listener, &identity, served, false, std::future::pending()).await
+        });
 
         let anonymous = push(&address, &member, &id, None).await;
         assert_eq!(anonymous.expect_err("heard").code(), Code::Unauthenticated);

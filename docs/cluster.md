@@ -5,11 +5,12 @@ Status: proposal, partly implemented.
 | Sections | State |
 |---|---|
 | 3 Transport, 4 Identity and security, 6 Replication | Done |
-| 8.3 Normal stop | Done |
+| 8.3 Normal stop | Done, but handing targets over first comes with 8.2 |
 | 5 Membership | Done |
 | 7.1 Placement, 7.2 Handover | Done |
 | 7.3 Failures | Done, not every line has its own test |
-| 7.4 Stability delay, 8.2 Drain, 9 Rolling upgrades | Planned |
+| 7.4 Stability delay, status of the cluster | Done |
+| 8.2 Drain, 9 Rolling upgrades | Planned |
 
 
 A cluster is a set of Astrawl nodes sharing one configuration and dividing the
@@ -116,8 +117,8 @@ Details:
   (`tokio::time::timeout` around the call). A frozen process still accepts TCP
   connections, but never completes the TLS handshake: with `connect_timeout` and
   the request timeout alone, the prototype never declared it dead.
-- One lazy connection per peer, probed with HTTP/2 keepalive: one silently lost
-  is replaced in a few seconds instead of being reused forever.
+- One lazy connection per peer, replaced after two pings without an answer: one
+  silently lost is not reused forever.
 - A node is connected to all the others, since it pings each of them.
 
 ## 4. Identity and security
@@ -358,31 +359,30 @@ opaque to clients: an `If-Match` obtained from one node works on another.
 **The most recent write wins, object by object.** Two people changing the same
 object on two nodes at the same moment lose one change, silently. `If-Match` only
 protects against what the answering node already knows. A clock running ahead wins
-conflicts unfairly: nodes compare clocks when they synchronize and warn beyond
+conflicts unfairly: nodes compare clocks in the answers to pings and warn beyond
 5 s. They never refuse an object for that, which would leave the cluster diverging
 for good.
 
 ### 6.3 Messages
 
-- **Push**, at each write: the object goes directly to every alive node. For each
-  peer, a task keeps the set of objects still to send and sends their latest
-  value, so that a burst of writes becomes a few large messages.
-- **Sync**, every 10 s with one other node in turn, with all of them at start, and
-  at once when an unknown node calls. At once also with a node whose answers
-  to pings show other versions. The two compare a digest (SHA-256 of all keys and versions,
-  sorted). If it differs, the caller sends its list of versions, gets what it
-  lacks, and pushes what the other lacks.
+- **Push**, at each write: the objects go directly to every node.
+- **Sync**, with a node whose answers to pings show other versions, at the first
+  answer or twice in a row. The two compare a digest (SHA-256 of all keys and
+  versions, sorted). If it differs, the caller sends its list of versions, gets
+  what it lacks, and pushes what the other lacks. A difference which a sync does
+  not settle, such as an object one of them cannot read, is tried again after a
+  minute.
 
 Merging keeps the highest version of each object, except for nodes, whose
 tombstones are final. It gives the same result whatever the order, repetitions
-included. An object is acknowledged once it is on disk.
+included. Between two tombstones of a node, the latest wins. An object is acknowledged once it is on disk.
 
 **Writing through the API**: check, save locally, push, then wait for the alive
 nodes, 1 s at most. The answer is a success in any case, since the write is saved
 and will spread:
 
 ```json
-{ "targets": 12, "missing": [{ "node": "node3", "reason": "down" }] }
+{ "targets": 12, "missing": [{ "node": "node3", "reason": "unreachable" }] }
 ```
 
 `missing` lists every known node which has not confirmed. No majority is
@@ -396,8 +396,7 @@ object deleted meanwhile, and restores it everywhere.
 **v1 never purges them.** One takes about 100 bytes, and creating an object again
 reuses its place: 10,000 deleted names make 1 MB. In exchange, a node can be away
 for a year and return safely: old versions lose, the deletions reach it, and
-changes made on it meanwhile apply if they are the most recent. `status` warns
-above 10,000.
+changes made on it meanwhile apply if they are the most recent.
 
 If purging is needed one day, the safe condition is that **every known node has
 the tombstone**, never an age. Nodes gone for good would then have to be removed.
@@ -578,11 +577,13 @@ one takes to finish.
 
 A node which crashes in a loop would take its targets back at each start. After a
 crash, it waits before announcing itself: it synchronizes and serves its API, but
-the others still see it as dead, so placement ignores it. No extra state is needed.
+the others still see it as not alive, so placement ignores it. It says so in its
+pings, and shows as `returning`.
 
 It waits 30 s when both hold:
 
-- its previous stop was not clean (recorded in `node.json`);
+- its previous stop was not clean (the file `running` of its data directory is
+  still there);
 - an alive node says it had declared it dead.
 
 It stops waiting if no alive node answers anymore: it may be the only one left.
@@ -655,7 +656,8 @@ astrawl node drain node2 && docker compose up -d node2
 `SIGTERM` and `docker stop` follow the same path, but **the time is not ours**:
 Docker kills after 10 s by default, Kubernetes after 30 s.
 
-1. The node marks itself as drained and hands its targets over.
+1. The node marks itself as drained and hands its targets over (not before 8.2:
+   for now it stops collecting at once).
 2. It finishes the collections left, and writes everything out.
 3. It announces that it leaves, and exits.
 
@@ -681,7 +683,7 @@ apart. This assumes that:
 
 - the target accepts two sessions at once, and announces the end of its initial
   state as gNMI requires;
-- the holder can read what is waiting within 5 s. If its output is slower than
+- the holder can read what is waiting within 1 s. If its output is slower than
   the target for that long, it logs what it gives up;
 - whatever reads the standard output of the nodes reads all of them: once written
   there, the data is out of our hands.
@@ -740,6 +742,7 @@ about 5 MB for 10,000 targets of 500 bytes.
 | `config.json` | Every replicated object, secrets sealed. Format 4 | Yes |
 | `node.json` | Below | Never |
 | `key` | Seals the secrets of this node | Never |
+| `running` | There while the node runs: still there after a crash | Never |
 | `ca.crt`, `token` | Copies for the local CLI, rewritten when they change | Derived |
 
 ```json
@@ -782,10 +785,12 @@ detected.
 `{node}` is a name or a `node_id`.
 
 `/v1/status` asks every alive node and waits 1 s at most. Results stay separated
-by node, so that a target held twice shows twice:
+by node, so that a target held twice shows twice. `this` names the answering node:
 
 ```json
-{ "nodes": { "node1": { "targets": {}, "invalid": {}, "warnings": {} } },
+{ "this": "node1",
+  "nodes": { "node1": { "targets": {}, "invalid": {}, "warnings": {},
+                        "holds": 0, "handing_over": [] } },
   "unanswered": ["node3"] }
 ```
 

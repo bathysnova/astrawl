@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde::Serialize;
+use serde_json::Value;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout, timeout_at};
 use tonic::transport::Channel;
@@ -20,7 +21,7 @@ use crate::node::{Node, lock};
 use crate::proto::cluster::cluster_client::ClusterClient;
 use crate::proto::cluster::{
     HandoverRequest, HeldTarget, Object, PingRequest, PingResponse, Progress, PushRequest,
-    SyncRequest,
+    StatusRequest, SyncRequest,
 };
 use crate::store::Store;
 use crate::time::now_millis;
@@ -57,6 +58,10 @@ pub(crate) struct Peers {
     instance: u64,
     /// Set once this node is stopping.
     leaving: AtomicBool,
+    /// Set while this node waits after a crash before taking targets.
+    returning: AtomicBool,
+    /// Set once another node says it had declared this one dead.
+    declared_dead: AtomicBool,
 }
 
 /// An owner, and the targets it says it took over.
@@ -107,6 +112,12 @@ impl Noticed {
     }
 }
 
+/// Whether a node which crashed stops waiting: the others never missed it, it has
+/// waited long enough, or nobody else can collect in the meantime.
+fn may_return(declared_dead: bool, waited: Duration, delay: Duration, others: &[Health]) -> bool {
+    !declared_dead || waited >= delay || !others.contains(&Health::Alive)
+}
+
 /// Tells an owner as much as a brief failure is worth: it must do better than
 /// receiving nothing to take over, until the failure lasts.
 fn claim(
@@ -139,6 +150,7 @@ impl Peers {
         key: String,
         authority: [u8; 32],
         instance: u64,
+        unclean: bool,
     ) -> Self {
         Self {
             node: Arc::downgrade(node),
@@ -150,6 +162,8 @@ impl Peers {
             liveness: Mutex::new(Liveness::new(Instant::now())),
             instance,
             leaving: AtomicBool::new(false),
+            returning: AtomicBool::new(unclean),
+            declared_dead: AtomicBool::new(false),
         }
     }
 
@@ -228,6 +242,11 @@ impl Peers {
         let noticed = lock(&self.noticed);
         let failed = noticed.iter().filter(|(_, n)| n.unreachable);
         failed.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Whether this node waits after a crash before taking targets.
+    pub(crate) fn returning(&self) -> bool {
+        self.returning.load(Ordering::SeqCst)
     }
 
     /// What is known of the node of this identifier, and whether two processes
@@ -361,6 +380,12 @@ impl Peers {
         let name = self.read(|store| store.node(id).flatten().map(|n| n.name.clone()));
         let name = name.flatten().unwrap_or_else(|| id.to_owned());
         self.said(id, &name, request.instance, request.leaving);
+        let declared_dead = {
+            let mut liveness = lock(&self.liveness);
+            let now = Instant::now();
+            liveness.returning(id, request.returning, now);
+            liveness.declared_dead(id, now)
+        };
         let reached = lock(&self.liveness)
             .reached(Instant::now())
             .map(|(id, age)| {
@@ -374,6 +399,8 @@ impl Peers {
             digest: self.read(Store::digest)?,
             reached,
             now: now_millis(),
+            returning: self.returning(),
+            declared_dead,
         })
     }
 
@@ -384,6 +411,7 @@ impl Peers {
         let request = PingRequest {
             instance: self.instance,
             leaving: self.leaving.load(Ordering::SeqCst),
+            returning: self.returning(),
         };
         let asked = Instant::now();
         let answer = match self.client(&peer) {
@@ -407,7 +435,17 @@ impl Peers {
         self.said(&peer.id, &peer.name, answer.instance, answer.leaving);
         let reached = answer.reached.into_iter();
         let reached = reached.map(|(id, age)| (id, Duration::from_millis(age)));
-        lock(&self.liveness).answered(&peer.id, asked, reached, &self.id);
+        {
+            let mut liveness = lock(&self.liveness);
+            liveness.returning(&peer.id, answer.returning, Instant::now());
+            // A returning node is not to be given targets yet.
+            if !answer.returning {
+                if answer.declared_dead {
+                    self.declared_dead.store(true, Ordering::SeqCst);
+                }
+                liveness.answered(&peer.id, asked, reached, &self.id);
+            }
+        }
         let skew = Duration::from_millis(now_millis().abs_diff(answer.now));
         let ours = self.read(Store::digest);
         let (synchronise, warn) = self.notice(&peer, |noticed| {
@@ -447,7 +485,7 @@ impl Peers {
             let gone = match health {
                 Health::Dead(_) | Health::Stopped => true,
                 Health::Alive => false,
-                Health::Leaving | Health::Unknown => continue,
+                Health::Leaving | Health::Returning | Health::Unknown => continue,
             };
             if self.notice(&peer, |n| std::mem::replace(&mut n.gone, gone)) != gone {
                 let what = match health {
@@ -487,6 +525,33 @@ impl Peers {
         while calls.join_next().await.is_some() {}
     }
 
+    /// How the collections of each of the other nodes go, by identifier and
+    /// name. Those which do not tell in time come without it.
+    pub(crate) async fn statuses(self: &Arc<Self>) -> Vec<(String, String, Option<Value>)> {
+        let mut calls = JoinSet::new();
+        for peer in self.list() {
+            let peers = self.clone();
+            calls.spawn(async move {
+                let answer = match peers.client(&peer) {
+                    Ok(mut client) if !peer.address.is_empty() => {
+                        let call = client.status(StatusRequest {});
+                        timeout(defaults::STATUS_WAIT, call).await.ok()
+                    }
+                    _ => None,
+                };
+                let told = answer.and_then(Result::ok);
+                let status = told.and_then(|t| serde_json::from_str(&t.into_inner().json).ok());
+                (peer.id, peer.name, status)
+            });
+        }
+        let mut statuses = Vec::new();
+        while let Some(answered) = calls.join_next().await {
+            // Fails only if a call panicked, which it reports itself.
+            statuses.extend(answered);
+        }
+        statuses
+    }
+
     /// Asks the owner which of these targets it took over.
     async fn ask_to_take(self: Arc<Self>, owner: Peer, targets: Vec<HeldTarget>) -> Accepted {
         let answer = match self.client(&owner) {
@@ -508,6 +573,8 @@ impl Peers {
     async fn share_targets(self: &Arc<Self>) {
         let started = Instant::now();
         let mut settled = false;
+        // Whether the wait after a crash was announced.
+        let mut told = false;
         // Since when the owner of each target has been collecting it well enough.
         let mut taken = HashMap::<String, (String, Instant)>::new();
         // Since when nothing of each target has been working here.
@@ -526,6 +593,21 @@ impl Peers {
             };
             if !settled {
                 continue;
+            }
+            if self.returning() {
+                let declared_dead = self.declared_dead.load(Ordering::SeqCst);
+                let delay = node.delays().stability;
+                if !may_return(declared_dead, started.elapsed(), delay, &health) {
+                    if !told {
+                        let delay = delay.as_secs();
+                        eprintln!(
+                            "back after a crash: waiting {delay} s before taking targets back"
+                        );
+                        told = true;
+                    }
+                    continue;
+                }
+                self.returning.store(false, Ordering::SeqCst);
             }
             let alive = peers.iter().zip(&health);
             let alive = alive.filter(|(_, health)| **health == Health::Alive);
@@ -610,6 +692,22 @@ mod tests {
 
         // Anything new is settled at once.
         assert!(noticed.due(b"other", b"ours", later));
+    }
+
+    #[test]
+    fn a_node_waits_only_when_missed_and_covered() {
+        let delay = Duration::from_secs(30);
+        let covered = [Health::Alive];
+        assert!(!may_return(true, Duration::ZERO, delay, &covered));
+        assert!(may_return(false, Duration::ZERO, delay, &covered));
+        assert!(may_return(true, delay, delay, &covered));
+        // Nobody left to collect in the meantime.
+        assert!(may_return(
+            true,
+            Duration::ZERO,
+            delay,
+            &[Health::Returning]
+        ));
     }
 
     #[test]

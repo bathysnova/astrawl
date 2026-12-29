@@ -243,8 +243,38 @@ fn check_version(headers: &HeaderMap, version: Option<Version>) -> Result<(), Ap
     Ok(())
 }
 
-async fn status(State(node): State<Arc<Node>>) -> Response {
-    Json(node.status()).into_response()
+/// How the collections of every node go, by name, and which nodes did not tell.
+/// Results stay apart, so that a target held twice shows twice.
+async fn status(State(node): State<Arc<Node>>) -> Result<Json<Value>, ApiError> {
+    let (this, name) = node.read(|store| {
+        let id = store.node_id().to_owned();
+        let name = store.node(&id).flatten().map(|member| member.name.clone());
+        (id, name.unwrap_or_else(|| "local".to_owned()))
+    });
+    let own = serde_json::to_value(node.status())
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut all = vec![(this, name.clone(), Some(own))];
+    if let Some(peers) = node.peers() {
+        all.extend(peers.statuses().await);
+    }
+    let mut nodes = serde_json::Map::new();
+    let mut unanswered = Vec::new();
+    for (id, name, status) in all {
+        // Names can collide between nodes which were apart.
+        let name = if nodes.contains_key(&name) {
+            format!("{name} ({})", id.get(..6).unwrap_or(&id))
+        } else {
+            name
+        };
+        match status {
+            Some(status) => drop(nodes.insert(name, status)),
+            None => unanswered.push(name),
+        }
+    }
+    unanswered.sort();
+    Ok(Json(
+        json!({ "this": name, "nodes": nodes, "unanswered": unanswered }),
+    ))
 }
 
 async fn resolved(

@@ -18,6 +18,8 @@ pub(crate) enum Health {
     Leaving,
     /// Said that it was stopping, and is not heard of anymore.
     Stopped,
+    /// Back after a crash, and waiting before taking targets.
+    Returning,
     /// No proof of life for too long, since this long if there ever was one.
     Dead(Option<Duration>),
     /// Not heard of yet, by a node which has only just started.
@@ -37,6 +39,8 @@ struct Seen {
     leaving: Option<u64>,
     /// When two processes were last seen using its identifier.
     duplicated: Option<Instant>,
+    /// When it last said that it is returning.
+    returning: Option<Instant>,
 }
 
 impl Seen {
@@ -105,8 +109,25 @@ impl Liveness {
         duplicated
     }
 
+    /// What a node says of its return after a crash.
+    pub(crate) fn returning(&mut self, id: &str, returning: bool, now: Instant) {
+        self.entry(id).returning = returning.then_some(now);
+    }
+
+    /// Whether this node has had no proof of life from that one for too long,
+    /// whatever that one says of itself.
+    pub(crate) fn declared_dead(&self, id: &str, now: Instant) -> bool {
+        let proof = self.seen.get(id).and_then(Seen::proof);
+        let since = proof.unwrap_or(self.started);
+        now.saturating_duration_since(since) >= defaults::DEAD_AFTER
+    }
+
     pub(crate) fn health(&self, id: &str, now: Instant) -> Health {
         let seen = self.seen.get(id);
+        let said = seen.and_then(|seen| seen.returning);
+        if said.is_some_and(|at| now.saturating_duration_since(at) < defaults::DEAD_AFTER) {
+            return Health::Returning;
+        }
         let proof = seen.and_then(Seen::proof);
         let age = proof.map(|at| now.saturating_duration_since(at));
         let fresh = age.is_some_and(|age| age < defaults::DEAD_AFTER);
@@ -222,5 +243,19 @@ mod tests {
 
         assert!(liveness.duplicated("b", at(start, 2)));
         assert!(!liveness.duplicated("b", at(start, 120)));
+    }
+
+    #[test]
+    fn a_returning_node_is_not_alive_and_stays_declared_dead() {
+        let start = Instant::now();
+        let mut liveness = Liveness::new(start);
+        let later = start + defaults::DEAD_AFTER;
+
+        liveness.returning("b", true, later);
+
+        assert_eq!(liveness.health("b", later), Health::Returning);
+        assert!(liveness.declared_dead("b", later));
+        liveness.returning("b", false, later);
+        assert_ne!(liveness.health("b", later), Health::Returning);
     }
 }

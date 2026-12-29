@@ -3,6 +3,7 @@
 mod support;
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use astrawl::node::Delays;
@@ -48,7 +49,7 @@ async fn collecting(fakes: &[FakeTarget]) -> TestNode {
 
 /// The targets a node collects and receives data from.
 async fn collects(node: &TestNode) -> BTreeSet<String> {
-    let (_, status) = node.get("/v1/status").await;
+    let status = node.status().await;
     let targets = status["targets"].as_object().expect("targets").iter();
     targets
         .filter(|(_, lists)| lists["system"]["synced"] == true)
@@ -136,7 +137,7 @@ async fn a_node_waits_before_reconnecting_to_a_target_it_no_longer_owns() {
 
     // Longer than `retry_max`: the delay left to ask the owner.
     eventually(5, async || {
-        let (_, status) = first.get("/v1/status").await;
+        let status = first.status().await;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock");
         let mut targets = status["targets"].as_object().expect("targets").values();
         targets.any(|lists| {
@@ -150,7 +151,7 @@ async fn a_node_waits_before_reconnecting_to_a_target_it_no_longer_owns() {
 
 /// The number of targets a node holds, whether they work or not.
 async fn holds(node: &TestNode) -> usize {
-    let (_, status) = node.get("/v1/status").await;
+    let status = node.status().await;
     status["targets"].as_object().expect("targets").len()
 }
 
@@ -170,6 +171,7 @@ async fn targets_which_are_down_are_let_go() {
     shared(&[&first], &fakes).await;
     first.set_delays(Delays {
         let_go: Duration::from_secs(1),
+        stability: Duration::from_secs(30),
     });
     fakes[0].limit_sessions(0);
     fakes[0].disconnect();
@@ -236,4 +238,59 @@ async fn a_brief_failure_does_not_hand_a_target_to_an_owner_which_cannot_reach_i
 
     assert_eq!(holds(&first).await, TARGETS);
     drop(second);
+}
+
+#[tokio::test]
+async fn a_node_which_crashed_waits_before_taking_targets_back() {
+    let fakes = [FakeTarget::start().await];
+    let first = collecting(&fakes).await;
+    let second = first.joined_by("second").await;
+    shared(&[&first, &second], &fakes).await;
+    let address = second.cluster_address();
+    let directory = second.stop().await;
+    shared(&[&first], &fakes).await;
+    // Long enough for the first node to have declared it dead.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    // As a crash leaves it.
+    fs::write(directory.0.join("running"), "").expect("write");
+
+    let second = TestNode::start_again(directory, &address).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    assert_eq!(holds(&second).await, 0);
+    assert_eq!(collects(&first).await.len(), TARGETS);
+    let (_, nodes) = first.get("/v1/nodes").await;
+    let nodes = nodes.as_object().expect("nodes").values();
+    let states: Vec<_> = nodes.map(|node| node["state"].clone()).collect();
+    assert!(states.contains(&json!("returning")), "{states:?}");
+
+    second.set_delays(Delays {
+        let_go: Duration::from_secs(30),
+        stability: Duration::ZERO,
+    });
+    shared(&[&first, &second], &fakes).await;
+}
+
+#[tokio::test]
+async fn any_node_tells_how_the_whole_cluster_goes() {
+    let fakes = [FakeTarget::start().await];
+    let first = collecting(&fakes).await;
+    let second = first.joined_by("second").await;
+    shared(&[&first, &second], &fakes).await;
+
+    let (_, status) = second.get("/v1/status").await;
+    let nodes = status["nodes"].as_object().expect("nodes");
+    let held: u64 = nodes
+        .values()
+        .filter_map(|node| node["holds"].as_u64())
+        .sum();
+    assert_eq!((nodes.len(), held), (2, TARGETS as u64), "{status}");
+    let (_, listed) = first.get("/v1/nodes").await;
+    let listed = listed.as_object().expect("nodes").values();
+    let owned: u64 = listed.filter_map(|node| node["owns"].as_u64()).sum();
+    assert_eq!(owned, TARGETS as u64);
+
+    let _directory = second.stop().await;
+    let (_, status) = first.get("/v1/status").await;
+    assert_eq!(status["unanswered"], json!(["second"]), "{status}");
 }

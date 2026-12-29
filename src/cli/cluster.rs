@@ -94,11 +94,25 @@ pub(crate) async fn node(command: NodeCommand) -> Result<(), BoxError> {
                     state.push_str(", duplicated");
                 }
                 let (address, software) = (text("address"), text("software"));
-                vec![text("name"), state, id.clone(), address, software]
+                let count = |field: &str| {
+                    let count = node[field].as_u64();
+                    count.map_or_else(|| "-".to_owned(), |count| count.to_string())
+                };
+                let (owns, holds) = (count("owns"), count("holds"));
+                vec![
+                    text("name"),
+                    state,
+                    owns,
+                    holds,
+                    id.clone(),
+                    address,
+                    software,
+                ]
             })
             .collect();
         rows.sort();
-        render::table(&["NAME", "STATE", "ID", "ADDRESS", "VERSION"], &rows)
+        let titles = ["NAME", "STATE", "OWNS", "HOLDS", "ID", "ADDRESS", "VERSION"];
+        render::table(&titles, &rows)
     };
     Ok(render::print(&text)?)
 }

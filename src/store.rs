@@ -34,6 +34,7 @@ const CONFIG_FILE: &str = "config.json";
 const KEY_FILE: &str = "key";
 const LOCK_FILE: &str = "lock";
 /// Left by a node removed from its cluster.
+const RUNNING_FILE: &str = "running";
 const REMOVED_FILE: &str = "removed";
 /// Where the secrets of [`Store::seal`] are considered to be.
 const FILE_PLACE: &str = "file";
@@ -395,6 +396,25 @@ impl Store {
     /// Records that this node was removed from its cluster.
     pub(crate) fn mark_removed(&self) -> Result<(), StoreError> {
         self.write_file(REMOVED_FILE, "removed from the cluster\n")
+    }
+
+    /// Records that the node runs. Returns whether it already was recorded so:
+    /// its previous run did not stop cleanly.
+    pub(crate) fn mark_running(&self) -> Result<bool, StoreError> {
+        let unclean = self.read_file(RUNNING_FILE)?.is_some();
+        self.write_file(RUNNING_FILE, "not stopped cleanly if still there\n")?;
+        Ok(unclean)
+    }
+
+    /// Records a clean stop.
+    pub(crate) fn mark_stopped(&self) -> Result<(), StoreError> {
+        let path = self.directory.join(RUNNING_FILE);
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                Err(StoreError::Io(path, error))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether the node of this data directory was removed from its cluster.

@@ -56,8 +56,7 @@ async fn configured() -> (FakeTarget, TestNode) {
 async fn wait_for_status(node: &TestNode, done: impl Fn(&Value) -> bool) -> Value {
     soon(async {
         loop {
-            let (status, body) = node.get("/v1/status").await;
-            assert_eq!(status, StatusCode::OK);
+            let body = node.status().await;
             if done(&body) {
                 return body;
             }
@@ -225,7 +224,7 @@ async fn a_deleted_target_is_no_longer_collected() {
     let (status, _) = node.delete("/v1/targets/leaf").await;
 
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(node.get("/v1/status").await.1["targets"], json!({}));
+    assert_eq!(node.status().await["targets"], json!({}));
 }
 
 #[tokio::test]

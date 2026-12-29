@@ -58,10 +58,12 @@ async fn nodes(State(node): State<Arc<Node>>) -> Json<Value> {
             }
             let (health, duplicated) = peers.health(id);
             let (state, silent) = match health {
+                _ if *id == this && peers.returning() => ("returning", None),
                 _ if *id == this => ("alive", None),
                 Health::Alive => ("alive", None),
                 Health::Leaving => ("leaving", None),
                 Health::Stopped => ("stopped", None),
+                Health::Returning => ("returning", None),
                 Health::Dead(silent) => ("dead", silent),
                 Health::Unknown => ("unknown", None),
             };
@@ -72,6 +74,17 @@ async fn nodes(State(node): State<Arc<Node>>) -> Json<Value> {
             }
             if duplicated {
                 described["duplicated"] = json!(true);
+            }
+        }
+        let mut statuses: Vec<_> = peers.statuses().await;
+        let own = serde_json::to_value(node.status()).ok();
+        statuses.push((this, String::new(), own));
+        for (id, _, status) in statuses {
+            if let (Some(described), Some(status)) = (nodes.get_mut(&id), status) {
+                let holds = status["holds"].as_u64().unwrap_or(0);
+                let leaving = status["handing_over"].as_array().map_or(0, Vec::len);
+                described["holds"] = json!(holds);
+                described["owns"] = json!(holds.saturating_sub(leaving as u64));
             }
         }
     }

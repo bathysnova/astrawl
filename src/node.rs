@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -64,6 +65,10 @@ pub struct Status {
     pub invalid: BTreeMap<Name, String>,
     /// Targets collected although their templates disagree, and on what.
     pub warnings: BTreeMap<Name, Vec<String>>,
+    /// How many targets this node holds, working or not.
+    pub holds: usize,
+    /// Those of them another node owns, and is about to take over.
+    pub handing_over: Vec<Name>,
 }
 
 struct State {
@@ -100,6 +105,7 @@ pub struct Node {
     /// Closes once the writing thread has written everything.
     written: Mutex<Option<oneshot::Receiver<()>>>,
     delays: Mutex<Delays>,
+    output_failed: Arc<AtomicBool>,
 }
 
 /// How long a node of a cluster waits before acting.
@@ -107,12 +113,15 @@ pub struct Node {
 pub struct Delays {
     /// See [`defaults::LET_GO_AFTER`].
     pub let_go: Duration,
+    /// See [`defaults::STABILITY_DELAY`].
+    pub stability: Duration,
 }
 
 impl Default for Delays {
     fn default() -> Self {
         Self {
             let_go: defaults::LET_GO_AFTER,
+            stability: defaults::STABILITY_DELAY,
         }
     }
 }
@@ -137,6 +146,8 @@ impl Node {
 
         let seen = status.clone();
         let (done, written) = oneshot::channel::<()>();
+        let output_failed = Arc::new(AtomicBool::new(false));
+        let broken = output_failed.clone();
         // A thread of its own, as writing may block.
         std::thread::spawn(move || {
             // Dropped when the thread ends.
@@ -153,6 +164,7 @@ impl Node {
                 // `stdout` is the only kind of output so far, so writing once
                 // serves all of them.
                 if let Err(error) = output::write_json(&mut out, &item) {
+                    broken.store(true, Ordering::SeqCst);
                     let _ = failed.send(error);
                     break;
                 }
@@ -207,9 +219,15 @@ impl Node {
             removed: watch::Sender::new(false),
             written: Mutex::new(Some(written)),
             delays: Mutex::default(),
+            output_failed,
         });
         node.reconcile(&mut lock(&node.state));
         (node, failure)
+    }
+
+    /// Whether the output failed, which leaves the node useless.
+    pub(crate) fn output_failed(&self) -> bool {
+        self.output_failed.load(Ordering::SeqCst)
     }
 
     /// Changes how long the node waits, as tests do.
@@ -406,7 +424,16 @@ impl Node {
 
     /// How the collections go.
     pub fn status(&self) -> Status {
-        lock(&self.status).clone()
+        // In the order `reconcile` takes them.
+        let state = lock(&self.state);
+        let mut status = lock(&self.status).clone();
+        status.holds = state.held.len();
+        let leaving = state
+            .held
+            .iter()
+            .filter(|name| state.others.contains_key(*name));
+        status.handing_over = leaving.cloned().collect();
+        status
     }
 
     fn reconcile(&self, state: &mut State) {

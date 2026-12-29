@@ -17,6 +17,8 @@ service Cluster {
   rpc Ping(PingRequest) returns (PingResponse);
   // Asked by a node about targets it collects but no longer owns.
   rpc Handover(HandoverRequest) returns (HandoverResponse);
+  // How the collections of the called node go.
+  rpc Status(StatusRequest) returns (StatusResponse);
 }
 
 message Version {
@@ -89,6 +91,8 @@ message PingRequest {
   uint64 instance = 1;
   // The caller is stopping.
   bool leaving = 2;
+  // See PingResponse.
+  bool returning = 3;
 }
 
 message PingResponse {
@@ -101,6 +105,11 @@ message PingResponse {
   map<string, uint64> reached = 4;
   // Milliseconds since the Unix epoch, to compare clocks.
   uint64 now = 5;
+  // The answering node waits after a crash before taking targets: its answer
+  // does not make it alive.
+  bool returning = 6;
+  // The answering node had no proof of life from the caller for too long.
+  bool declared_dead = 7;
 }
 
 // How well a subscription list is collected.
@@ -127,4 +136,11 @@ message HandoverResponse {
   // Targets the answering node owns and collects at least as well: the caller
   // may stop.
   repeated string accepted = 1;
+}
+
+message StatusRequest {}
+
+message StatusResponse {
+  // As its API tells it, in JSON: only people read it.
+  string json = 1;
 }

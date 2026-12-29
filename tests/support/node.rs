@@ -232,6 +232,14 @@ impl TestNode {
         Self::join(name, &self.join_token().await.1).await
     }
 
+    /// How its own collections go.
+    pub async fn status(&self) -> Value {
+        let (status, mut body) = self.get("/v1/status").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let this = body["this"].as_str().expect("its name").to_owned();
+        body["nodes"][this].take()
+    }
+
     pub async fn delete(&self, path: &str) -> (StatusCode, Value) {
         self.request(Method::DELETE, path, None).await
     }

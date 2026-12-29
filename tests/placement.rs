@@ -5,11 +5,11 @@ mod support;
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use astrawl::cluster::JoinToken;
-use axum::http::{Method, StatusCode};
+use astrawl::node::Delays;
+use axum::http::StatusCode;
 use serde_json::{Value, json};
-use support::FakeTarget;
 use support::node::TestNode;
+use support::{FakeTarget, eventually};
 
 const TARGETS: usize = 10;
 
@@ -46,20 +46,6 @@ async fn collecting(fakes: &[FakeTarget]) -> TestNode {
     node
 }
 
-async fn token(node: &TestNode) -> JoinToken {
-    let answer = node
-        .send(
-            &node.token,
-            Method::POST,
-            "/v1/join-tokens",
-            &[],
-            Some(json!({})),
-        )
-        .await;
-    let text = answer.body["token"].as_str().expect("token");
-    text.parse().expect("a valid token")
-}
-
 /// The targets a node collects and receives data from.
 async fn collects(node: &TestNode) -> BTreeSet<String> {
     let (_, status) = node.get("/v1/status").await;
@@ -74,26 +60,18 @@ async fn collects(node: &TestNode) -> BTreeSet<String> {
 /// node at least one.
 async fn shared(nodes: &[&TestNode], fakes: &[FakeTarget]) {
     let expected: BTreeSet<_> = (0..TARGETS).map(|i| format!("leaf{i}")).collect();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let mut held = Vec::new();
-            for node in nodes {
-                held.push(collects(node).await);
-            }
-            let total: usize = held.iter().map(BTreeSet::len).sum();
-            let all: BTreeSet<_> = held.iter().flatten().cloned().collect();
-            if total == TARGETS
-                && all == expected
-                && held.iter().all(|h| !h.is_empty())
-                && fakes.iter().map(FakeTarget::sessions).sum::<usize>() == TARGETS
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+    eventually(20, async || {
+        let mut held = Vec::new();
+        for node in nodes {
+            held.push(collects(node).await);
         }
+        let all: BTreeSet<_> = held.iter().flatten().cloned().collect();
+        held.iter().map(BTreeSet::len).sum::<usize>() == TARGETS
+            && all == expected
+            && held.iter().all(|h| !h.is_empty())
+            && fakes.iter().map(FakeTarget::sessions).sum::<usize>() == TARGETS
     })
-    .await
-    .expect("never shared");
+    .await;
 }
 
 #[tokio::test]
@@ -102,7 +80,7 @@ async fn targets_are_shared_with_a_joining_node_and_taken_back_when_it_stops() {
     let first = collecting(&fakes).await;
     shared(&[&first], &fakes).await;
 
-    let second = TestNode::join("second", &token(&first).await).await;
+    let second = first.joined_by("second").await;
     shared(&[&first, &second], &fakes).await;
 
     let _directory = second.stop().await;
@@ -117,7 +95,7 @@ async fn a_target_is_not_let_go_before_its_new_owner_collects_it() {
     // As a device which refuses a second session: the new owner cannot work.
     fakes[0].limit_sessions(TARGETS);
 
-    let second = TestNode::join("second", &token(&first).await).await;
+    let second = first.joined_by("second").await;
     tokio::time::sleep(Duration::from_secs(4)).await;
 
     assert_eq!(collects(&first).await.len(), TARGETS);
@@ -138,7 +116,7 @@ async fn targets_move_from_a_device_which_closes_the_older_session() {
     let first = collecting(&fakes).await;
     shared(&[&first], &fakes).await;
 
-    let second = TestNode::join("second", &token(&first).await).await;
+    let second = first.joined_by("second").await;
 
     // The two nodes do not take the sessions back from each other forever.
     shared(&[&first, &second], &fakes).await;
@@ -151,29 +129,22 @@ async fn a_node_waits_before_reconnecting_to_a_target_it_no_longer_owns() {
     shared(&[&first], &fakes).await;
     // The new owner cannot work, so that the first node keeps every target.
     fakes[0].limit_sessions(TARGETS);
-    let second = TestNode::join("second", &token(&first).await).await;
+    let second = first.joined_by("second").await;
     tokio::time::sleep(Duration::from_secs(3)).await;
 
     fakes[0].disconnect();
 
     // Longer than `retry_max`: the delay left to ask the owner.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let (_, status) = first.get("/v1/status").await;
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock");
-            let targets = status["targets"].as_object().expect("targets").values();
-            let waits = targets.filter_map(|lists| lists["system"]["retry_at"].as_u64());
-            if waits
-                .into_iter()
-                .any(|at| u128::from(at) > now.as_millis() + 1500)
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    eventually(5, async || {
+        let (_, status) = first.get("/v1/status").await;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock");
+        let mut targets = status["targets"].as_object().expect("targets").values();
+        targets.any(|lists| {
+            let at = lists["system"]["retry_at"].as_u64();
+            at.is_some_and(|at| u128::from(at) > now.as_millis() + 1500)
+        })
     })
-    .await
-    .expect("never waited");
+    .await;
     drop(second);
 }
 
@@ -185,17 +156,11 @@ async fn holds(node: &TestNode) -> usize {
 
 /// Waits until each node holds a part of the targets, and no target is held twice.
 async fn split(first: &TestNode, second: &TestNode) {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let (mine, theirs) = (holds(first).await, holds(second).await);
-            if mine > 0 && theirs > 0 && mine + theirs == TARGETS {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+    eventually(20, async || {
+        let (mine, theirs) = (holds(first).await, holds(second).await);
+        mine > 0 && theirs > 0 && mine + theirs == TARGETS
     })
-    .await
-    .expect("never split");
+    .await;
 }
 
 #[tokio::test]
@@ -203,10 +168,13 @@ async fn targets_which_are_down_are_let_go() {
     let fakes = [FakeTarget::start().await];
     let first = collecting(&fakes).await;
     shared(&[&first], &fakes).await;
+    first.set_delays(Delays {
+        let_go: Duration::from_secs(1),
+    });
     fakes[0].limit_sessions(0);
     fakes[0].disconnect();
 
-    let second = TestNode::join("second", &token(&first).await).await;
+    let second = first.joined_by("second").await;
 
     split(&first, &second).await;
 }
@@ -228,7 +196,7 @@ async fn a_subscription_list_the_device_refuses_does_not_hold_a_target_back() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     shared(&[&first], &fakes).await;
 
-    let second = TestNode::join("second", &token(&first).await).await;
+    let second = first.joined_by("second").await;
 
     shared(&[&first, &second], &fakes).await;
 }
@@ -237,22 +205,35 @@ async fn a_subscription_list_the_device_refuses_does_not_hold_a_target_back() {
 async fn a_node_taken_for_dead_is_covered_until_it_is_seen_again() {
     let fakes = [FakeTarget::start().await];
     let first = collecting(&fakes).await;
-    let second = TestNode::start_relayed("second", Some(&token(&first).await)).await;
+    let second = TestNode::start_relayed("second", Some(&first.join_token().await.1)).await;
     shared(&[&first, &second], &fakes).await;
     let relay = second.relay.as_ref().expect("relayed");
 
     // Nobody reaches it, while it still collects and reaches the other one.
     relay.cut();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while collects(&first).await.len() < TARGETS {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("never covered");
+    eventually(20, async || collects(&first).await.len() == TARGETS).await;
     // Twice rather than not at all.
     assert!(fakes[0].sessions() > TARGETS);
 
     relay.restore();
     shared(&[&first, &second], &fakes).await;
+}
+
+#[tokio::test]
+async fn a_brief_failure_does_not_hand_a_target_to_an_owner_which_cannot_reach_it() {
+    let fakes = [FakeTarget::start().await];
+    let first = collecting(&fakes).await;
+    shared(&[&first], &fakes).await;
+    // The new owner cannot work, so that the first node keeps every target.
+    fakes[0].limit_sessions(TARGETS);
+    let second = first.joined_by("second").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // A short cut, which fails both nodes.
+    fakes[0].limit_sessions(0);
+    fakes[0].disconnect();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    assert_eq!(holds(&first).await, TARGETS);
+    drop(second);
 }

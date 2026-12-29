@@ -72,18 +72,16 @@ message VersionedKey {
 message SyncRequest {
   // Of every key and version.
   bytes digest = 1;
-  uint64 now = 2;
   // Empty at first, given when the digests differ.
-  repeated VersionedKey versions = 3;
+  repeated VersionedKey versions = 2;
 }
 
 message SyncResponse {
   bool same = 1;
-  uint64 now = 2;
   // What the caller lacks.
-  repeated Object objects = 3;
+  repeated Object objects = 2;
   // What it should push back.
-  repeated Key wanted = 4;
+  repeated Key wanted = 3;
 }
 
 message PingRequest {
@@ -101,22 +99,24 @@ message PingResponse {
   // By node identifier, how long ago in milliseconds the answering node got an
   // answer from it. Never what it heard from others.
   map<string, uint64> reached = 4;
+  // Milliseconds since the Unix epoch, to compare clocks.
+  uint64 now = 5;
 }
 
 // How well a subscription list is collected.
-enum Level {
+enum Progress {
   // No call, or it failed.
-  LEVEL_NOT_WORKING = 0;
+  PROGRESS_NOT_WORKING = 0;
   // Data arrives, without the whole initial state yet.
-  LEVEL_RECEIVING = 1;
+  PROGRESS_RECEIVING = 1;
   // The whole initial state is written out.
-  LEVEL_SYNCED = 2;
+  PROGRESS_SYNCED = 2;
 }
 
 message HeldTarget {
   string name = 1;
   // How well the caller collects each subscription list.
-  map<string, Level> lists = 2;
+  map<string, Progress> lists = 2;
 }
 
 message HandoverRequest {

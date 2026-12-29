@@ -50,11 +50,6 @@ pub(super) fn channel(
     Endpoint::from_shared(format!("https://{address}"))?
         .connect_timeout(defaults::CONNECT_TIMEOUT)
         .timeout(defaults::CLUSTER_CALL_TIMEOUT)
-        // A connection silently lost, as to a firewall forgetting it, would
-        // otherwise be reused forever.
-        .http2_keep_alive_interval(defaults::CLUSTER_KEEPALIVE_INTERVAL)
-        .keep_alive_timeout(defaults::CLUSTER_KEEPALIVE_TIMEOUT)
-        .keep_alive_while_idle(true)
         .tls_config_with_verifier(tls, Arc::new(verifier))
 }
 

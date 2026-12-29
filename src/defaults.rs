@@ -140,12 +140,18 @@ pub const HANDOVER_OVERLAP: Duration = Duration::from_secs(1);
 /// device which accepts only one.
 pub const HANDOVER_RETRY: Duration = Duration::from_secs(2);
 
+/// How long every subscription of a target must have failed before a node which
+/// no longer owns it gives it up to an owner which fails too: a brief cut must
+/// not leave it to one which cannot reach it.
+pub const LET_GO_AFTER: Duration = Duration::from_secs(30);
+
+/// Time before synchronising again with a node whose differences the last
+/// synchronisation did not settle, as when it holds what this one cannot read.
+pub const RESYNC_DELAY: Duration = Duration::from_secs(60);
+
 /// Time a starting node waits at most to hear from the others before collecting:
 /// it would otherwise believe itself alone.
 pub const STARTUP_WAIT: Duration = Duration::from_secs(3);
-
-/// Time between two synchronisations with one of the other nodes.
-pub const SYNC_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Time a write waits for the other nodes to confirm it.
 pub const PUSH_WAIT: Duration = Duration::from_secs(1);
@@ -158,9 +164,3 @@ pub const CLOCK_WARNING: Duration = Duration::from_secs(5);
 
 /// How long a join token is valid, unless asked otherwise.
 pub const JOIN_TOKEN_TTL: Duration = Duration::from_secs(3600);
-
-/// How often a connection between nodes is probed, and how long the answer is
-/// waited for before the connection is replaced. Together they stay under
-/// [`CLUSTER_CALL_TIMEOUT`], so that a dead one costs a single call.
-pub const CLUSTER_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3);
-pub const CLUSTER_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(3);

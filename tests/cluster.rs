@@ -13,24 +13,7 @@ use axum::http::{Method, StatusCode};
 use serde_json::json;
 use support::directory::Directory;
 use support::node::TestNode;
-use support::soon;
-
-/// A new token of the node, as `join-token create` gets it.
-async fn token(node: &TestNode) -> (String, JoinToken) {
-    let answer = node
-        .send(
-            &node.token,
-            Method::POST,
-            "/v1/join-tokens",
-            &[],
-            Some(json!({})),
-        )
-        .await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
-    let text = answer.body["token"].as_str().expect("token");
-    let id = answer.body["id"].as_str().expect("id").to_owned();
-    (id, text.parse().expect("a valid token"))
-}
+use support::{eventually, soon};
 
 /// Joins with what `directory` holds, as `astrawl start --join` does.
 async fn join(
@@ -59,7 +42,7 @@ async fn a_node_joins_and_holds_the_same_objects() {
     });
     let (status, body) = member.put("/v1/templates/lab", template).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (_, token) = token(&member).await;
+    let (_, token) = member.join_token().await;
     let directory = Directory::new();
 
     join(&directory, &token, None, "second")
@@ -83,7 +66,7 @@ async fn a_node_joins_and_holds_the_same_objects() {
 #[tokio::test]
 async fn an_interrupted_join_can_be_tried_again() {
     let member = TestNode::start_listening("first").await;
-    let (_, token) = token(&member).await;
+    let (_, token) = member.join_token().await;
     let directory = Directory::new();
     join(&directory, &token, None, "second")
         .await
@@ -103,7 +86,7 @@ async fn an_interrupted_join_can_be_tried_again() {
 async fn a_member_of_another_cluster_is_not_told_the_secret() {
     let member = TestNode::start_listening("first").await;
     let other = TestNode::start_listening("other").await;
-    let (_, token) = token(&member).await;
+    let (_, token) = member.join_token().await;
     let directory = Directory::new();
 
     let refused = join(&directory, &token, Some(&other.cluster_address()), "second").await;
@@ -116,7 +99,7 @@ async fn a_member_of_another_cluster_is_not_told_the_secret() {
 #[tokio::test]
 async fn a_revoked_token_is_refused() {
     let member = TestNode::start_listening("first").await;
-    let (id, token) = token(&member).await;
+    let (id, token) = member.join_token().await;
     let (status, _) = member.delete(&format!("/v1/join-tokens/{id}")).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let directory = Directory::new();
@@ -132,25 +115,15 @@ async fn a_revoked_token_is_refused() {
 async fn a_node_which_does_not_listen_gives_no_token() {
     let node = TestNode::start().await;
 
-    let answer = node
-        .send(
-            &node.token,
-            Method::POST,
-            "/v1/join-tokens",
-            &[],
-            Some(json!({})),
-        )
-        .await;
+    let (status, body) = node.post("/v1/join-tokens", json!({})).await;
 
-    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
 }
 
 /// Waits until the object at `path` of the node is, or is not, there.
 async fn wait_until(node: &TestNode, path: &str, there: bool) {
-    soon(async {
-        while (node.get(path).await.0 == StatusCode::OK) != there {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+    eventually(10, async || {
+        (node.get(path).await.0 == StatusCode::OK) == there
     })
     .await;
 }
@@ -166,8 +139,7 @@ async fn add_output(node: &TestNode, name: &str) -> serde_json::Value {
 #[tokio::test]
 async fn a_write_on_any_node_is_on_the_others_when_it_answers() {
     let first = TestNode::start_listening("first").await;
-    let (_, token) = token(&first).await;
-    let second = TestNode::join("second", &token).await;
+    let second = first.joined_by("second").await;
 
     let body = add_output(&first, "one").await;
     assert_eq!(body.get("missing"), None, "{body}");
@@ -183,8 +155,7 @@ async fn a_write_on_any_node_is_on_the_others_when_it_answers() {
 #[tokio::test]
 async fn a_version_read_on_one_node_holds_on_another() {
     let first = TestNode::start_listening("first").await;
-    let (_, token) = token(&first).await;
-    let second = TestNode::join("second", &token).await;
+    let second = first.joined_by("second").await;
     add_output(&first, "one").await;
     let read = first
         .send(&first.token, Method::GET, "/v1/outputs/one", &[], None)
@@ -208,11 +179,9 @@ async fn a_version_read_on_one_node_holds_on_another() {
 #[tokio::test]
 async fn nodes_admitted_by_different_members_get_to_know_each_other() {
     let first = TestNode::start_listening("first").await;
-    let (_, token) = token(&first).await;
-    let second = TestNode::join("second", &token).await;
-    let (_, later) = self::token(&second).await;
+    let second = first.joined_by("second").await;
 
-    let third = TestNode::join("third", &later).await;
+    let third = second.joined_by("third").await;
     add_output(&third, "from-third").await;
 
     wait_until(&first, "/v1/outputs/from-third", true).await;
@@ -224,8 +193,7 @@ async fn nodes_admitted_by_different_members_get_to_know_each_other() {
 #[tokio::test]
 async fn a_node_which_was_away_is_reported_and_catches_up() {
     let first = TestNode::start_listening("first").await;
-    let (_, token) = token(&first).await;
-    let second = TestNode::join("second", &token).await;
+    let second = first.joined_by("second").await;
     add_output(&first, "before").await;
     let address = second.cluster_address();
     let directory = second.stop().await;
@@ -240,10 +208,8 @@ async fn a_node_which_was_away_is_reported_and_catches_up() {
     wait_until(&second, "/v1/outputs/before", false).await;
     // Waited for again, once a call reached it: it can be seen alive just
     // before.
-    soon(async {
-        while add_output(&first, "after").await.get("missing").is_some() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+    eventually(10, async || {
+        add_output(&first, "after").await.get("missing").is_none()
     })
     .await;
 }
@@ -251,8 +217,7 @@ async fn a_node_which_was_away_is_reported_and_catches_up() {
 #[tokio::test]
 async fn a_replaced_api_token_is_replaced_everywhere() {
     let first = TestNode::start_listening("first").await;
-    let (_, token) = token(&first).await;
-    let second = TestNode::join("second", &token).await;
+    let second = first.joined_by("second").await;
 
     let answer = first
         .send(
@@ -289,7 +254,7 @@ async fn id_of(node: &TestNode, name: &str) -> Option<String> {
 async fn a_connection_lost_without_a_word_is_replaced() {
     // Both directions: one left alone would repair the other.
     let first = TestNode::start_relayed("first", None).await;
-    let (_, token) = token(&first).await;
+    let (_, token) = first.join_token().await;
     let second = TestNode::start_relayed("second", Some(&token)).await;
     add_output(&first, "before").await;
     add_output(&second, "also").await;
@@ -299,20 +264,16 @@ async fn a_connection_lost_without_a_word_is_replaced() {
     }
     add_output(&first, "after").await;
 
-    tokio::time::timeout(Duration::from_secs(40), async {
-        while second.get("/v1/outputs/after").await.0 != StatusCode::OK {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+    eventually(40, async || {
+        second.get("/v1/outputs/after").await.0 == StatusCode::OK
     })
-    .await
-    .expect("never received");
+    .await;
 }
 
 #[tokio::test]
 async fn stopping_releases_the_data_directory_during_a_synchronisation() {
     let first = TestNode::start_relayed("first", None).await;
-    let (_, token) = token(&first).await;
-    let second = TestNode::join("second", &token).await;
+    let second = first.joined_by("second").await;
     let address = second.cluster_address();
     let directory = second.stop().await;
     // The synchronisation a node starts with now never ends.
@@ -329,26 +290,19 @@ async fn stopping_releases_the_data_directory_during_a_synchronisation() {
 /// long it took.
 async fn wait_state(node: &TestNode, name: &str, state: &str) -> Duration {
     let start = std::time::Instant::now();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let (_, nodes) = node.get("/v1/nodes").await;
-            let mut nodes = nodes.as_object().expect("nodes").values();
-            if nodes.any(|n| n["name"] == name && n["state"] == state) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+    eventually(20, async || {
+        let (_, nodes) = node.get("/v1/nodes").await;
+        let mut nodes = nodes.as_object().expect("nodes").values();
+        nodes.any(|n| n["name"] == name && n["state"] == state)
     })
-    .await
-    .unwrap_or_else(|_| panic!("{name} never {state}"));
+    .await;
     start.elapsed()
 }
 
 #[tokio::test]
 async fn a_node_which_stops_is_seen_as_such_at_once() {
     let first = TestNode::start_listening("first").await;
-    let (_, token) = token(&first).await;
-    let second = TestNode::join("second", &token).await;
+    let second = first.joined_by("second").await;
     wait_state(&first, "second", "alive").await;
     wait_state(&second, "first", "alive").await;
     let address = second.cluster_address();
@@ -367,7 +321,7 @@ async fn a_node_which_stops_is_seen_as_such_at_once() {
 #[tokio::test]
 async fn an_unreachable_node_is_dead_until_it_answers_again() {
     let first = TestNode::start_listening("first").await;
-    let (_, token) = token(&first).await;
+    let (_, token) = first.join_token().await;
     let second = TestNode::start_relayed("second", Some(&token)).await;
     wait_state(&first, "second", "alive").await;
     let relay = second.relay.as_ref().expect("relayed");
@@ -385,7 +339,7 @@ async fn an_unreachable_node_is_dead_until_it_answers_again() {
 #[tokio::test]
 async fn a_missed_write_is_caught_up_by_the_next_pings() {
     let first = TestNode::start_listening("first").await;
-    let (_, token) = token(&first).await;
+    let (_, token) = first.join_token().await;
     let second = TestNode::start_relayed("second", Some(&token)).await;
     wait_state(&first, "second", "alive").await;
 
@@ -394,20 +348,16 @@ async fn a_missed_write_is_caught_up_by_the_next_pings() {
     add_output(&first, "missed").await;
 
     // Well before the periodic synchronisation.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while second.get("/v1/outputs/missed").await.0 != StatusCode::OK {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+    eventually(5, async || {
+        second.get("/v1/outputs/missed").await.0 == StatusCode::OK
     })
-    .await
-    .expect("not caught up");
+    .await;
 }
 
 #[tokio::test]
 async fn a_node_which_answers_is_removed_only_by_force_and_then_stops() {
     let first = TestNode::start_listening("first").await;
-    let (_, token) = token(&first).await;
-    let second = TestNode::join("second", &token).await;
+    let second = first.joined_by("second").await;
 
     let (status, body) = first.delete("/v1/nodes/second").await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -432,11 +382,10 @@ async fn a_node_which_answers_is_removed_only_by_force_and_then_stops() {
 #[tokio::test]
 async fn a_token_names_the_node_which_created_it_first() {
     let first = TestNode::start_listening("first").await;
-    let (_, token) = token(&first).await;
-    let second = TestNode::join("second", &token).await;
+    let second = first.joined_by("second").await;
 
     for node in [&first, &second] {
-        let (_, token) = self::token(node).await;
+        let (_, token) = node.join_token().await;
         assert_eq!(token.addresses[0], node.cluster_address());
         assert_eq!(token.addresses.len(), 2);
     }

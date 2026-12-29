@@ -48,6 +48,19 @@ impl Store {
         self.set(NODES, id, member, |state| &mut state.nodes)
     }
 
+    /// Removes a node and revokes every join token, as it may know them, in one
+    /// change.
+    pub fn remove_node(&mut self, id: &str) -> Result<(), StoreError> {
+        let mut next = self.state.clone();
+        let version = self.next_version();
+        for token in std::mem::take(&mut next.join_tokens).into_keys() {
+            next.versions.insert((JOIN_TOKENS, token), version.clone());
+        }
+        next.nodes.remove(id);
+        next.versions.insert((NODES, id.to_owned()), version);
+        self.commit(next)
+    }
+
     /// Adds or revokes a join token, and saves.
     pub fn set_join_token(&mut self, hash: &str, expiry: Option<u64>) -> Result<(), StoreError> {
         self.set(JOIN_TOKENS, hash, expiry, |state| &mut state.join_tokens)

@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout, timeout_at};
 use tonic::transport::Channel;
@@ -15,12 +14,13 @@ use tonic::{Code, Status};
 
 use super::liveness::{Health, Liveness};
 use super::tls;
-use crate::collect::describe;
+use crate::collect::{describe, describe_status};
 use crate::defaults;
 use crate::node::{Node, lock};
 use crate::proto::cluster::cluster_client::ClusterClient;
 use crate::proto::cluster::{
-    HandoverRequest, HeldTarget, Level, Object, PingRequest, PingResponse, PushRequest, SyncRequest,
+    HandoverRequest, HeldTarget, Object, PingRequest, PingResponse, Progress, PushRequest,
+    SyncRequest,
 };
 use crate::store::Store;
 use crate::time::now_millis;
@@ -49,27 +49,86 @@ pub(crate) struct Peers {
     chain: String,
     key: String,
     authority: [u8; 32],
-    /// By node identifier, with the address they lead to.
-    channels: Mutex<HashMap<String, (String, Channel)>>,
-    /// Nodes whose last call failed. Writes do not wait for them.
-    unreachable: Mutex<HashSet<String>>,
-    /// Set to synchronise with every node at once.
-    pub(super) wake: Notify,
+    /// What was noticed of each node, by identifier.
+    noticed: Mutex<HashMap<String, Noticed>>,
     liveness: Mutex<Liveness>,
     /// New at each start, to tell this process from another one using the same
     /// data directory.
     instance: u64,
     /// Set once this node is stopping.
     leaving: AtomicBool,
+}
+
+/// An owner, and the targets it says it took over.
+type Accepted = (String, Vec<String>);
+
+/// What this node noticed of another one while calling it.
+#[derive(Default)]
+struct Noticed {
+    /// With the address it leads to.
+    channel: Option<(String, Channel)>,
+    /// Its last call failed. Writes do not wait for it.
+    unreachable: bool,
     /// Failed pings in a row.
-    failures: Mutex<HashMap<String, u32>>,
-    /// Nodes whose last answer to a ping showed other versions than ours.
-    differed: Mutex<HashSet<String>>,
-    /// Nodes to synchronise with without waiting, and what tells so.
-    behind: Mutex<HashSet<String>>,
-    lagging: Notify,
-    /// Nodes reported dead or stopped, to say so once.
-    gone: Mutex<HashSet<String>>,
+    failures: u32,
+    /// Its last answer showed the versions we hold.
+    alike: bool,
+    synchronising: bool,
+    /// The two digests of the last synchronisation started, and when.
+    tried: Option<(Vec<u8>, Vec<u8>, Instant)>,
+    /// Reported dead or stopped, to say so once.
+    gone: bool,
+    /// Its clock was reported wrong, to say so once.
+    skewed: bool,
+}
+
+impl Noticed {
+    /// Whether to synchronise, now that a node shows the digest `theirs` while
+    /// this one holds `ours`.
+    fn due(&mut self, theirs: &[u8], ours: &[u8], now: Instant) -> bool {
+        let alike = theirs == ours;
+        // Not at the first difference: a write may be on its way.
+        let again = !alike && !self.alike;
+        self.alike = alike;
+        if !again || self.synchronising {
+            return false;
+        }
+        // Once more would settle no more than the last time.
+        if let Some((t, o, at)) = &self.tried
+            && t == theirs
+            && o == ours
+            && now.duration_since(*at) < defaults::RESYNC_DELAY
+        {
+            return false;
+        }
+        self.tried = Some((theirs.to_vec(), ours.to_vec(), now));
+        self.synchronising = true;
+        true
+    }
+}
+
+/// Tells an owner as much as a brief failure is worth: it must do better than
+/// receiving nothing to take over, until the failure lasts.
+fn claim(
+    target: &mut HeldTarget,
+    failing: &mut HashMap<String, Instant>,
+    let_go: Duration,
+) -> bool {
+    let failed = |progress: &i32| *progress == Progress::NotWorking as i32;
+    if !target.lists.values().all(failed) {
+        failing.remove(&target.name);
+        return false;
+    }
+    let since = failing
+        .entry(target.name.clone())
+        .or_insert_with(Instant::now);
+    if since.elapsed() >= let_go || target.lists.is_empty() {
+        return true;
+    }
+    for progress in target.lists.values_mut() {
+        *progress = Progress::Receiving as i32;
+    }
+    false
 }
 
 impl Peers {
@@ -87,17 +146,10 @@ impl Peers {
             chain,
             key,
             authority,
-            channels: Mutex::default(),
-            unreachable: Mutex::default(),
-            wake: Notify::new(),
+            noticed: Mutex::default(),
             liveness: Mutex::new(Liveness::new(Instant::now())),
             instance,
             leaving: AtomicBool::new(false),
-            failures: Mutex::default(),
-            differed: Mutex::default(),
-            behind: Mutex::default(),
-            lagging: Notify::new(),
-            gone: Mutex::default(),
         }
     }
 
@@ -126,21 +178,24 @@ impl Peers {
         peers
     }
 
+    fn notice<T>(&self, peer: &Peer, change: impl FnOnce(&mut Noticed) -> T) -> T {
+        change(lock(&self.noticed).entry(peer.id.clone()).or_default())
+    }
+
     fn client(&self, peer: &Peer) -> Result<ClusterClient<Channel>, Status> {
-        let mut channels = lock(&self.channels);
-        let known = channels.get(&peer.id);
-        let channel = match known.filter(|(address, _)| *address == peer.address) {
-            Some((_, channel)) => channel.clone(),
-            None => {
-                let identity = Some((self.chain.as_str(), self.key.as_str()));
-                let endpoint =
-                    tls::channel(&peer.address, self.authority, Some(&peer.id), identity)
-                        .map_err(|e| Status::unavailable(describe(&e)))?;
-                let channel = endpoint.connect_lazy();
-                channels.insert(peer.id.clone(), (peer.address.clone(), channel.clone()));
-                channel
+        let channel = self.notice(peer, |noticed| {
+            if let Some((address, channel)) = &noticed.channel
+                && *address == peer.address
+            {
+                return Ok(channel.clone());
             }
-        };
+            let identity = Some((self.chain.as_str(), self.key.as_str()));
+            let endpoint = tls::channel(&peer.address, self.authority, Some(&peer.id), identity)
+                .map_err(|e| Status::unavailable(describe(&e)))?;
+            let channel = endpoint.connect_lazy();
+            noticed.channel = Some((peer.address.clone(), channel.clone()));
+            Ok::<_, Status>(channel)
+        })?;
         Ok(ClusterClient::new(channel)
             .max_decoding_message_size(defaults::MAX_CLUSTER_MESSAGE_SIZE)
             .max_encoding_message_size(defaults::MAX_CLUSTER_MESSAGE_SIZE))
@@ -153,25 +208,26 @@ impl Peers {
             // Only a member refuses like this, and only a removed node.
             node.set_removed();
         }
-        let mut unreachable = lock(&self.unreachable);
+        let (before, gone) = self.notice(peer, |n| {
+            let before = std::mem::replace(&mut n.unreachable, failure.is_some());
+            (before, n.gone)
+        });
         match failure {
-            Some(status) => {
-                if unreachable.insert(peer.id.clone()) {
-                    let (name, address) = (&peer.name, &peer.address);
-                    eprintln!("node {name} ({address}): {}", describe(status));
-                }
+            Some(status) if !before => {
+                let (name, address) = (&peer.name, &peer.address);
+                eprintln!("node {name} ({address}): {}", describe_status(status));
             }
-            None => {
-                if unreachable.remove(&peer.id) {
-                    eprintln!("node {}: answering again", peer.name);
-                }
-            }
+            // A node reported gone is reported back by `report`.
+            None if before && !gone => eprintln!("node {}: answering again", peer.name),
+            _ => {}
         }
     }
 
     /// Identifiers of the nodes whose last call failed.
     pub(crate) fn unreachable(&self) -> HashSet<String> {
-        lock(&self.unreachable).clone()
+        let noticed = lock(&self.noticed);
+        let failed = noticed.iter().filter(|(_, n)| n.unreachable);
+        failed.map(|(id, _)| id.clone()).collect()
     }
 
     /// What is known of the node of this identifier, and whether two processes
@@ -185,7 +241,7 @@ impl Peers {
     /// Whether the node of this identifier answers a call now.
     pub(crate) async fn answers(self: &Arc<Self>, id: &str) -> bool {
         match self.callable().into_iter().find(|peer| peer.id == id) {
-            Some(peer) => self.synchronise(&peer).await.is_ok(),
+            Some(peer) => self.clone().ping(peer).await,
             None => false,
         }
     }
@@ -212,7 +268,7 @@ impl Peers {
             .into_iter()
             .filter(|peer| Some(peer.id.as_str()) != except)
             .map(|peer| {
-                let down = lock(&self.unreachable).contains(&peer.id);
+                let down = self.notice(&peer, |n| n.unreachable);
                 let call = (!peer.address.is_empty()).then(|| {
                     let (peers, objects, to) = (self.clone(), objects.clone(), peer.clone());
                     tokio::spawn(async move { peers.push_to(&to, objects).await })
@@ -227,7 +283,7 @@ impl Peers {
                 Some(_) if down => Some("unreachable".to_owned()),
                 Some(call) => match timeout_at(deadline, call).await {
                     Ok(Ok(Ok(()))) => None,
-                    Ok(Ok(Err(status))) => Some(describe(&status)),
+                    Ok(Ok(Err(status))) => Some(describe_status(&status)),
                     Ok(Err(_)) | Err(_) => {
                         // The call goes on, and tells if it succeeds. Until
                         // then, later writes are not slowed down.
@@ -261,18 +317,9 @@ impl Peers {
         };
         let request = |versions| SyncRequest {
             digest: digest.clone(),
-            now: now_millis(),
             versions,
         };
         let answer = client.sync(request(Vec::new())).await?.into_inner();
-        let skew = now_millis().abs_diff(answer.now);
-        if u128::from(skew) > defaults::CLOCK_WARNING.as_millis() {
-            eprintln!(
-                "node {}: the clocks differ by {} s, which decides unfairly between changes",
-                peer.name,
-                skew / 1000
-            );
-        }
         if answer.same {
             return Ok(());
         }
@@ -296,20 +343,6 @@ impl Peers {
             client.push(PushRequest { objects }).await?;
         }
         Ok(())
-    }
-
-    async fn synchronise_all(self: &Arc<Self>) {
-        // Aborted if this is dropped: nothing goes on once the node stops.
-        let mut calls = JoinSet::new();
-        for peer in self.callable() {
-            let peers = self.clone();
-            calls.spawn(async move {
-                let synchronised = peers.synchronise(&peer).await;
-                peers.answered(&peer, synchronised.as_ref().err());
-            });
-        }
-        // Fails only if a call panicked, which it reports itself.
-        while calls.join_next().await.is_some() {}
     }
 
     /// Records what a node said of itself when asking or answering.
@@ -340,10 +373,14 @@ impl Peers {
             leaving: self.leaving.load(Ordering::SeqCst),
             digest: self.read(Store::digest)?,
             reached,
+            now: now_millis(),
         })
     }
 
-    async fn ping(self: Arc<Self>, peer: Peer) {
+    /// Asks a node for a proof of life, and synchronises with it if its answer
+    /// shows other versions twice in a row, or the first time. Returns whether it
+    /// answered.
+    async fn ping(self: Arc<Self>, peer: Peer) -> bool {
         let request = PingRequest {
             instance: self.instance,
             leaving: self.leaving.load(Ordering::SeqCst),
@@ -357,52 +394,68 @@ impl Peers {
         };
         self.answered(&peer, answer.as_ref().err());
         let Ok(answer) = answer.map(tonic::Response::into_inner) else {
-            let mut failures = lock(&self.failures);
-            let failed = failures.entry(peer.id.clone()).or_default();
-            *failed += 1;
-            // The connection may be lost without either side knowing.
-            if *failed >= defaults::PING_FAILURES_TO_RECONNECT {
-                *failed = 0;
-                lock(&self.channels).remove(&peer.id);
-            }
-            return;
+            self.notice(&peer, |noticed| {
+                noticed.failures += 1;
+                // The connection may be lost without either side knowing.
+                if noticed.failures >= defaults::PING_FAILURES_TO_RECONNECT {
+                    noticed.failures = 0;
+                    noticed.channel = None;
+                }
+            });
+            return false;
         };
-        lock(&self.failures).remove(&peer.id);
         self.said(&peer.id, &peer.name, answer.instance, answer.leaving);
         let reached = answer.reached.into_iter();
         let reached = reached.map(|(id, age)| (id, Duration::from_millis(age)));
         lock(&self.liveness).answered(&peer.id, asked, reached, &self.id);
-        if self.read(Store::digest).is_some_and(|d| d == answer.digest) {
-            lock(&self.differed).remove(&peer.id);
-        } else if !lock(&self.differed).insert(peer.id.clone()) {
-            // Twice in a row: not only a write on its way.
-            lock(&self.differed).remove(&peer.id);
-            lock(&self.behind).insert(peer.id);
-            self.lagging.notify_one();
+        let skew = Duration::from_millis(now_millis().abs_diff(answer.now));
+        let ours = self.read(Store::digest);
+        let (synchronise, warn) = self.notice(&peer, |noticed| {
+            noticed.failures = 0;
+            let synchronise =
+                ours.is_some_and(|ours| noticed.due(&answer.digest, &ours, Instant::now()));
+            let skewed = skew > defaults::CLOCK_WARNING;
+            (
+                synchronise,
+                skewed && !std::mem::replace(&mut noticed.skewed, skewed),
+            )
+        });
+        if warn {
+            let (name, skew) = (&peer.name, skew.as_secs());
+            eprintln!(
+                "node {name}: the clocks differ by {skew} s, which decides unfairly between changes"
+            );
         }
+        if synchronise {
+            let synchronised = self.synchronise(&peer).await;
+            self.answered(&peer, synchronised.as_ref().err());
+            self.notice(&peer, |noticed| {
+                noticed.synchronising = false;
+                if synchronised.is_err() {
+                    // Nothing was compared: try again at once.
+                    noticed.tried = None;
+                }
+            });
+        }
+        true
     }
 
     /// Says which nodes are now considered gone, and which are back.
     fn report(&self) {
         for peer in self.callable() {
             let (health, _) = self.health(&peer.id);
-            let mut gone = lock(&self.gone);
-            match health {
-                Health::Dead(_) | Health::Stopped => {
-                    if gone.insert(peer.id) {
-                        let what = match health {
-                            Health::Stopped => "has stopped",
-                            _ => "is considered dead",
-                        };
-                        eprintln!("node {} {what}", peer.name);
-                    }
-                }
-                Health::Alive => {
-                    if gone.remove(&peer.id) {
-                        eprintln!("node {} is alive again", peer.name);
-                    }
-                }
-                Health::Leaving | Health::Unknown => {}
+            let gone = match health {
+                Health::Dead(_) | Health::Stopped => true,
+                Health::Alive => false,
+                Health::Leaving | Health::Unknown => continue,
+            };
+            if self.notice(&peer, |n| std::mem::replace(&mut n.gone, gone)) != gone {
+                let what = match health {
+                    Health::Stopped => "has stopped",
+                    Health::Dead(_) => "is considered dead",
+                    _ => "is alive again",
+                };
+                eprintln!("node {} {what}", peer.name);
             }
         }
     }
@@ -434,59 +487,31 @@ impl Peers {
         while calls.join_next().await.is_some() {}
     }
 
-    /// Synchronises with every node at start and when woken, with those which
-    /// pings show to differ, and with one of them in turn from time to time.
-    async fn synchronise_in_turn(self: &Arc<Self>) {
-        self.synchronise_all().await;
-        let mut ticks = interval(defaults::SYNC_INTERVAL);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        ticks.tick().await;
-        let mut turn = 0;
-        loop {
-            tokio::select! {
-                _ = ticks.tick() => {
-                    let peers = self.callable();
-                    if let Some(peer) = peers.get(turn % peers.len().max(1)) {
-                        let synchronised = self.synchronise(peer).await;
-                        self.answered(peer, synchronised.as_ref().err());
-                    }
-                    turn = turn.wrapping_add(1);
-                }
-                () = self.wake.notified() => self.synchronise_all().await,
-                () = self.lagging.notified() => {
-                    let behind = std::mem::take(&mut *lock(&self.behind));
-                    for peer in self.callable() {
-                        if behind.contains(&peer.id) {
-                            let synchronised = self.synchronise(&peer).await;
-                            self.answered(&peer, synchronised.as_ref().err());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// Asks the owner which of these targets it took over.
-    async fn ask_to_take(&self, owner: &Peer, targets: Vec<HeldTarget>) -> Vec<String> {
-        let Ok(mut client) = self.client(owner) else {
-            return Vec::new();
+    async fn ask_to_take(self: Arc<Self>, owner: Peer, targets: Vec<HeldTarget>) -> Accepted {
+        let answer = match self.client(&owner) {
+            // A failure is told by the pings: the question is asked again.
+            Ok(mut client) => {
+                let call = client.handover(HandoverRequest { targets });
+                timeout(defaults::PING_TIMEOUT, call).await.ok()
+            }
+            Err(_) => None,
         };
-        let call = client.handover(HandoverRequest { targets });
-        // A failure is told by the pings: the question is asked again.
-        let answer = timeout(defaults::PING_TIMEOUT, call).await;
-        answer
-            .ok()
+        let accepted = answer
             .and_then(Result::ok)
-            .map_or_else(Vec::new, |answer| answer.into_inner().accepted)
+            .map_or_else(Vec::new, |answer| answer.into_inner().accepted);
+        (owner.id, accepted)
     }
 
     /// Tells the node which others can own targets, and hands over to them what
     /// this one no longer owns.
-    async fn share_targets(&self) {
+    async fn share_targets(self: &Arc<Self>) {
         let started = Instant::now();
         let mut settled = false;
         // Since when the owner of each target has been collecting it well enough.
         let mut taken = HashMap::<String, (String, Instant)>::new();
+        // Since when nothing of each target has been working here.
+        let mut failing = HashMap::<String, Instant>::new();
         let mut ticks = interval(defaults::HANDOVER_INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -508,21 +533,36 @@ impl Peers {
             nodes.insert(self.id.clone());
             node.share(nodes);
             let wanted = node.to_hand_over();
+            let let_go = node.delays().let_go;
             drop(node);
 
             let mut release = Vec::new();
-            let mut still = HashMap::new();
-            for (owner, targets) in wanted {
+            let mut held = HashSet::new();
+            // All at once: a slow owner must not delay the others.
+            let mut questions = JoinSet::new();
+            for (owner, mut targets) in wanted {
                 let Some(peer) = peers.iter().find(|peer| peer.id == owner) else {
                     continue;
                 };
-                // Nothing is lost by stopping what does not work anyway.
-                let idle: HashSet<_> = targets
-                    .iter()
-                    .filter(|t| t.lists.values().all(|&l| l == Level::NotWorking as i32))
-                    .map(|t| t.name.clone())
-                    .collect();
-                for name in self.ask_to_take(peer, targets).await {
+                // Nothing is lost by stopping what has long not worked anyway.
+                let mut idle = HashSet::new();
+                for target in &mut targets {
+                    held.insert(target.name.clone());
+                    if claim(target, &mut failing, let_go) {
+                        idle.insert(target.name.clone());
+                    }
+                }
+                let question = self.clone().ask_to_take(peer.clone(), targets);
+                questions.spawn(async move { (question.await, idle) });
+            }
+            failing.retain(|name, _| held.contains(name));
+            let mut still = HashMap::new();
+            while let Some(answered) = questions.join_next().await {
+                // Fails only if a call panicked, which it reports itself.
+                let Ok(((owner, accepted), idle)) = answered else {
+                    continue;
+                };
+                for name in accepted {
                     let since = match taken.get(&name) {
                         Some((before, since)) if *before == owner => *since,
                         _ => Instant::now(),
@@ -546,10 +586,46 @@ impl Peers {
 
     /// Keeps up with the other nodes and shares the targets until dropped.
     pub(super) async fn run(self: Arc<Self>) {
-        tokio::join!(
-            self.ping_all(),
-            self.synchronise_in_turn(),
-            self.share_targets()
-        );
+        tokio::join!(self.ping_all(), self.share_targets());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_difference_which_stays_is_not_synchronised_again_and_again() {
+        let start = Instant::now();
+        let mut noticed = Noticed::default();
+        assert!(noticed.due(b"theirs", b"ours", start));
+        noticed.synchronising = false;
+
+        // Settled nothing: not again before long.
+        assert!(!noticed.due(b"theirs", b"ours", start));
+        assert!(!noticed.due(b"theirs", b"ours", start));
+        let later = start + defaults::RESYNC_DELAY;
+        assert!(noticed.due(b"theirs", b"ours", later));
+        noticed.synchronising = false;
+
+        // Anything new is settled at once.
+        assert!(noticed.due(b"other", b"ours", later));
+    }
+
+    #[test]
+    fn a_brief_failure_is_claimed_as_receiving() {
+        let target = || HeldTarget {
+            name: "leaf".to_owned(),
+            lists: [("system".to_owned(), Progress::NotWorking as i32)].into(),
+        };
+        let mut failing = HashMap::new();
+
+        let mut brief = target();
+        assert!(!claim(&mut brief, &mut failing, Duration::from_secs(30)));
+        assert_eq!(brief.lists["system"], Progress::Receiving as i32);
+
+        let mut lasting = target();
+        assert!(claim(&mut lasting, &mut failing, Duration::ZERO));
+        assert_eq!(lasting.lists["system"], Progress::NotWorking as i32);
     }
 }

@@ -28,7 +28,6 @@ use crate::proto::cluster::{
     PushRequest, PushResponse, SyncRequest, SyncResponse,
 };
 use crate::store::StoreError;
-use crate::time::now_millis;
 
 /// Serves the other nodes and keeps up with them until `shutdown` completes.
 pub async fn serve(
@@ -64,10 +63,7 @@ pub async fn serve(
         .max_decoding_message_size(defaults::MAX_CLUSTER_MESSAGE_SIZE)
         .max_encoding_message_size(defaults::MAX_CLUSTER_MESSAGE_SIZE);
     // Before anything of a request is read.
-    let known = Known {
-        node,
-        peers: peers.clone(),
-    };
+    let known = Known { node };
     let members = tonic::service::interceptor::InterceptedService::new(members, known);
 
     let (stopping, stopped) = oneshot::channel();
@@ -113,7 +109,6 @@ struct Caller(String);
 #[derive(Clone)]
 struct Known {
     node: Arc<Node>,
-    peers: Arc<Peers>,
 }
 
 impl Interceptor for Known {
@@ -135,11 +130,8 @@ impl Interceptor for Known {
                 Ok(request)
             }
             Some(false) => Err(Status::permission_denied("this node was removed")),
-            None => {
-                // It may have joined through another node a moment ago.
-                self.peers.wake.notify_one();
-                Err(Status::failed_precondition("this node is not known yet"))
-            }
+            // It may have joined through another node a moment ago.
+            None => Err(Status::failed_precondition("this node is not known yet")),
         }
     }
 }
@@ -190,7 +182,6 @@ impl Cluster for Members {
         let answer = self.0.read(|store| {
             let mut answer = SyncResponse {
                 same: request.digest == store.digest(),
-                now: now_millis(),
                 ..Default::default()
             };
             if !answer.same && !request.versions.is_empty() {
@@ -297,14 +288,7 @@ mod tests {
         let address = listener.local_addr().expect("address").to_string();
         let served = node.clone();
         let id = member.identity.node_id.clone();
-        let identity = Identity {
-            authority: member.identity.authority.clone(),
-            certificate: member.identity.certificate.clone(),
-            key: member.identity.key.clone(),
-            token: member.identity.token.clone(),
-            node_id: id.clone(),
-            node_name: member.identity.node_name.clone(),
-        };
+        let identity = member.identity.clone();
         tokio::spawn(
             async move { serve(listener, &identity, served, std::future::pending()).await },
         );

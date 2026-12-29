@@ -116,11 +116,7 @@ async fn remove_node(
     }
     let ((), missing) = node
         .write(move |store| {
-            let tokens: Vec<_> = store.join_tokens().map(|(id, _)| id.clone()).collect();
-            for token in tokens {
-                store.set_join_token(&token, None)?;
-            }
-            store.set_node(&id, None)?;
+            store.remove_node(&id)?;
             Ok::<_, ApiError>(())
         })
         .await?;

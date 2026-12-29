@@ -56,14 +56,15 @@ fn read(version: Option<cluster::Version>) -> Result<Version, StoreError> {
     })
 }
 
-/// Whether a version of an object replaces another: the latest wins, except for
-/// nodes, whose removal is final.
+/// Whether a version of an object replaces another: the latest wins, except that
+/// the removal of a node is final.
 fn supersedes(kind: &str, new: (&Version, bool), old: Option<(&Version, bool)>) -> bool {
     let Some(old) = old else {
         return true;
     };
-    if kind == NODES && (old.1 || new.1) {
-        return !old.1;
+    // Between two removals the latest wins too, or each side would keep its own.
+    if kind == NODES && old.1 != new.1 {
+        return new.1;
     }
     new.0 > old.0
 }
@@ -543,6 +544,25 @@ mod tests {
 
         assert_eq!(first.store.node("gone"), Some(None));
         assert_eq!(second.store.node("gone"), Some(None));
+        assert_eq!(first.store.digest(), second.store.digest());
+    }
+
+    #[test]
+    fn two_removals_of_one_node_end_up_alike() {
+        let member = crate::store::Member {
+            name: "c".to_owned(),
+            address: "127.0.0.1:1".to_owned(),
+            software: "test".to_owned(),
+            level: 1,
+        };
+        let mut first = Replica::new("a");
+        first.store.set_node("gone", Some(member)).expect("set");
+        let mut second = first.copy("b");
+        first.store.set_node("gone", None).expect("removed");
+        second.store.set_node("gone", None).expect("removed");
+
+        synchronise(&mut first, &mut second);
+
         assert_eq!(first.store.digest(), second.store.digest());
     }
 

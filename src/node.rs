@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -11,8 +12,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::cluster::{self, Missing, Peers};
 use crate::collect::{Event, OnEvent, TargetNotification, Timing, describe};
 use crate::config::{Config, Name};
+use crate::defaults;
 use crate::output;
-use crate::proto::cluster::{HeldTarget, Level, Object};
+use crate::proto::cluster::{HeldTarget, Object, Progress};
 use crate::reconcile::{Changes, Collector};
 use crate::store::{Store, StoreError};
 use crate::time::now_millis;
@@ -40,15 +42,15 @@ pub struct Collection {
 
 impl Collection {
     /// How well it does, to compare two nodes collecting the same target.
-    pub(crate) fn level(&self) -> Level {
+    pub(crate) fn progress(&self) -> Progress {
         if self.error.is_some() {
-            Level::NotWorking
+            Progress::NotWorking
         } else if self.synced && self.written {
-            Level::Synced
+            Progress::Synced
         } else if self.synced || self.last_received.is_some() {
-            Level::Receiving
+            Progress::Receiving
         } else {
-            Level::NotWorking
+            Progress::NotWorking
         }
     }
 }
@@ -97,6 +99,22 @@ pub struct Node {
     removed: watch::Sender<bool>,
     /// Closes once the writing thread has written everything.
     written: Mutex<Option<oneshot::Receiver<()>>>,
+    delays: Mutex<Delays>,
+}
+
+/// How long a node of a cluster waits before acting.
+#[derive(Debug, Clone, Copy)]
+pub struct Delays {
+    /// See [`defaults::LET_GO_AFTER`].
+    pub let_go: Duration,
+}
+
+impl Default for Delays {
+    fn default() -> Self {
+        Self {
+            let_go: defaults::LET_GO_AFTER,
+        }
+    }
 }
 
 impl Node {
@@ -188,9 +206,19 @@ impl Node {
             peers: OnceLock::new(),
             removed: watch::Sender::new(false),
             written: Mutex::new(Some(written)),
+            delays: Mutex::default(),
         });
         node.reconcile(&mut lock(&node.state));
         (node, failure)
+    }
+
+    /// Changes how long the node waits, as tests do.
+    pub fn set_delays(&self, delays: Delays) {
+        *lock(&self.delays) = delays;
+    }
+
+    pub(crate) fn delays(&self) -> Delays {
+        *lock(&self.delays)
     }
 
     /// Stops collecting, and returns once everything received is written. Later
@@ -325,7 +353,7 @@ impl Node {
             };
             let lists = status.targets.get(name).into_iter().flatten();
             let lists = lists
-                .map(|(list, collection)| (list.clone(), collection.level().into()))
+                .map(|(list, collection)| (list.clone(), collection.progress().into()))
                 .collect();
             wanted.entry(owner.clone()).or_default().push(HeldTarget {
                 name: name.clone(),
@@ -350,7 +378,7 @@ impl Node {
         let lists = status.targets.get(name);
         held.lists.iter().all(|(list, &level)| {
             let mine = lists.and_then(|lists| lists.get(list));
-            mine.map_or(Level::NotWorking, Collection::level) as i32 >= level
+            mine.map_or(Progress::NotWorking, Collection::progress) as i32 >= level
         })
     }
 
@@ -374,22 +402,6 @@ impl Node {
     /// Reads the store while nothing changes it.
     pub fn read<T>(&self, read: impl FnOnce(&Store) -> T) -> T {
         read(&lock(&self.state).store)
-    }
-
-    /// Saves a change, then collects accordingly. See [`Store::update`]. Returns
-    /// how many targets it changed the behaviour of.
-    ///
-    /// `change` also sees the store as it is, and can refuse.
-    pub fn update<E: From<StoreError>>(
-        &self,
-        change: impl FnOnce(&Store, &mut Config) -> Result<(), E>,
-    ) -> Result<usize, E> {
-        let mut state = lock(&self.state);
-        let before = state.store.snapshot();
-        state.store.try_update(change)?;
-        let changed = before.targets_changed(state.store.config());
-        self.reconcile(&mut state);
-        Ok(changed)
     }
 
     /// How the collections go.

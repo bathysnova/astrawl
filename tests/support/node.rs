@@ -1,12 +1,14 @@
 //! A node served in the test process, and a client of its API.
 
+use std::sync::{Arc, Weak};
+
 use astrawl::api::{Answer, Client, Identity};
 use astrawl::cluster::{self, JoinToken, Joiner};
 use astrawl::identity;
-use astrawl::node::Node;
+use astrawl::node::{Delays, Node};
 use astrawl::serve;
 use axum::http::{HeaderName, Method, StatusCode};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -36,6 +38,8 @@ pub struct TestNode {
     server: JoinHandle<std::io::Result<()>>,
     /// What the others reach it through, when it does not give its own address.
     pub relay: Option<Proxy>,
+    /// Weak, so that stopping releases the data directory.
+    node: Weak<Node>,
 }
 
 impl TestNode {
@@ -107,6 +111,7 @@ impl TestNode {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         let (node, _) = Node::start(store, std::io::sink());
+        let weak = Arc::downgrade(&node);
         let (stop, stopped) = oneshot::channel::<()>();
         let (token, certificate) = (identity.token.clone(), identity.authority.clone());
         let server = tokio::spawn(async move {
@@ -124,7 +129,16 @@ impl TestNode {
             stop,
             server,
             relay,
+            node: weak,
         }
+    }
+
+    /// Changes how long the node waits, to not make a test last as long.
+    pub fn set_delays(&self, delays: Delays) {
+        self.node
+            .upgrade()
+            .expect("a running node")
+            .set_delays(delays);
     }
 
     /// Stops the node and starts it again on the same directory.
@@ -199,6 +213,23 @@ impl TestNode {
 
     pub async fn put(&self, path: &str, body: Value) -> (StatusCode, Value) {
         self.request(Method::PUT, path, Some(body)).await
+    }
+
+    pub async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        self.request(Method::POST, path, Some(body)).await
+    }
+
+    /// A new token to join its cluster, and its identifier.
+    pub async fn join_token(&self) -> (String, JoinToken) {
+        let (status, body) = self.post("/v1/join-tokens", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let text = |field: &str| body[field].as_str().expect("text").to_owned();
+        (text("id"), text("token").parse().expect("a valid token"))
+    }
+
+    /// Starts another node of its cluster, under this name.
+    pub async fn joined_by(&self, name: &str) -> Self {
+        Self::join(name, &self.join_token().await.1).await
     }
 
     pub async fn delete(&self, path: &str) -> (StatusCode, Value) {

@@ -39,6 +39,21 @@ pub fn soon<F: Future>(expected: F) -> impl Future<Output = F::Output> {
     }
 }
 
+/// Waits until `check` holds, for at most this many seconds.
+#[track_caller]
+pub fn eventually(seconds: u64, check: impl AsyncFn() -> bool) -> impl Future<Output = ()> {
+    let caller = std::panic::Location::caller();
+    async move {
+        let holds = async {
+            while !check().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let holds = tokio::time::timeout(Duration::from_secs(seconds), holds);
+        holds.await.unwrap_or_else(|_| panic!("never: {caller}"));
+    }
+}
+
 /// The only account accepted by a secure target.
 pub const USERNAME: &str = "admin";
 pub const PASSWORD: &str = "test-password";

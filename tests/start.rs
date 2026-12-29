@@ -7,7 +7,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
 use support::directory::Directory;
 use support::node::TestNode;
 
@@ -45,24 +44,10 @@ async fn refused(directory: &Path, arguments: &str, join: Option<String>) -> Str
     .expect("command task")
 }
 
-/// A token of the cluster of `member`, as text.
-async fn token(member: &TestNode) -> String {
-    let client = member
-        .send(
-            &member.token,
-            axum::http::Method::POST,
-            "/v1/join-tokens",
-            &[],
-            Some(json!({})),
-        )
-        .await;
-    client.body["token"].as_str().expect("token").to_owned()
-}
-
 #[tokio::test]
 async fn joining_with_a_local_mistake_leaves_no_trace_in_the_cluster() {
     let member = TestNode::start_listening("first").await;
-    let token = token(&member).await;
+    let token = member.join_token().await.1.to_string();
     let taken = TcpListener::bind("127.0.0.1:0").expect("bind");
     let taken = taken.local_addr().map(|a| (taken, a)).expect("address");
     let listen = "--cluster-listen 127.0.0.1:0 --node-name second";
@@ -93,8 +78,7 @@ async fn an_empty_join_variable_is_no_variable() {
 #[tokio::test]
 async fn a_member_does_not_restart_in_a_way_which_harms_the_cluster() {
     let first = TestNode::start_listening("first").await;
-    let text = token(&first).await;
-    let second = TestNode::join("second", &text.parse().expect("token")).await;
+    let second = first.joined_by("second").await;
     let directory = second.stop().await;
     let common = "--listen 127.0.0.1:0";
     let listening = format!("{common} --cluster-listen 127.0.0.1:0");

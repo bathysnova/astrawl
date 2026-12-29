@@ -13,10 +13,9 @@ use astrawl::connect::Transport;
 use astrawl::node::Node;
 use astrawl::proto::gnmi::typed_value;
 use astrawl::reconcile::{Changes, Collector};
-use astrawl::store::StoreError;
 use support::client::{FAST_SAMPLE, ON_CHANGE, names, path, receive};
 use support::directory::Directory;
-use support::{FakeTarget, soon};
+use support::{FakeTarget, eventually, soon};
 use tokio::sync::mpsc;
 
 fn list(text: &str) -> SubscriptionList {
@@ -432,13 +431,10 @@ async fn a_stopping_node_writes_everything_it_received() {
     let fake = FakeTarget::start().await;
     let directory = Directory::new();
     let gate = Gate::default();
-    let (node, _failure) = Node::start(directory.open(), gate.clone());
+    let mut store = directory.open();
     let wanted = config(&fake);
-    node.update(|_, config| {
-        *config = wanted;
-        Ok::<_, StoreError>(())
-    })
-    .expect("saved");
+    store.update(|config| *config = wanted).expect("saved");
+    let (node, _failure) = Node::start(store, gate.clone());
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let stopping = tokio::spawn(async move { node.stop().await });
@@ -465,10 +461,5 @@ async fn a_stopped_collection_ends_its_call_on_the_target() {
     tap.config.targets.clear();
     tap.apply();
 
-    soon(async {
-        while tap.fake.sessions() > 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
+    eventually(10, async || tap.fake.sessions() == 0).await;
 }

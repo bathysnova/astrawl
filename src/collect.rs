@@ -144,12 +144,31 @@ pub fn describe(error: &(dyn Error + 'static)) -> String {
     }
 }
 
-/// Rewords the usual failures to reach a target, whose causes are obscure.
+/// Usual failures to reach anyone, whose causes are obscure.
+const NETWORK_CAUSES: [(&str, &str); 3] = [
+    ("Connection refused", "connection refused"),
+    ("close_notify", "the connection was closed without warning"),
+    ("failed to lookup address", "cannot resolve the address"),
+];
+
+/// Why a call between nodes failed. A status displays its causes in their debug
+/// form, so only those are told when there are any.
+pub(crate) fn describe_status(status: &tonic::Status) -> String {
+    let text = match status.source() {
+        Some(source) => describe(source),
+        None => status.message().to_owned(),
+    };
+    reword(&NETWORK_CAUSES, &text).unwrap_or(text)
+}
+
+fn reword(causes: &[(&str, &str)], text: &str) -> Option<String> {
+    let found = causes.iter().find(|(cause, _)| text.contains(cause));
+    found.map(|(_, plain)| (*plain).to_owned())
+}
+
+/// Rewords the usual failures to reach a target.
 fn explain(text: String) -> String {
-    const CAUSES: [(&str, &str); 6] = [
-        ("Connection refused", "connection refused"),
-        ("close_notify", "the connection was closed without warning"),
-        ("failed to lookup address", "cannot resolve the address"),
+    const CAUSES: [(&str, &str); 3] = [
         (
             "InvalidContentType",
             "the target does not speak TLS: see --insecure",
@@ -163,8 +182,8 @@ fn explain(text: String) -> String {
             "the target certificate is signed by an unknown authority: see --tls-ca",
         ),
     ];
-    if let Some((_, plain)) = CAUSES.iter().find(|(cause, _)| text.contains(cause)) {
-        (*plain).to_owned()
+    if let Some(plain) = reword(&NETWORK_CAUSES, &text).or_else(|| reword(&CAUSES, &text)) {
+        plain
     } else if text.contains("not valid for name") {
         format!("{text}: see --tls-server-name")
     } else {

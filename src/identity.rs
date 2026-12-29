@@ -152,6 +152,7 @@ pub fn check_names(names: &[String]) -> Result<(), StoreError> {
 }
 
 /// What the node presents, and what it asks from clients of its API.
+#[derive(Clone)]
 pub struct Identity {
     /// Certificate of the cluster CA (PEM), which clients must trust.
     pub authority: String,

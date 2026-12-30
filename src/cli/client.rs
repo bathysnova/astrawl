@@ -26,7 +26,7 @@ pub(crate) struct ApiFlags {
     #[arg(long, global = true, env = "ASTRAWL_SERVER")]
     server: Option<String>,
 
-    /// CA certificate of the cluster [default: `ca.crt` in the data directory]
+    /// CA certificate of the node [default: `ca.crt` in the data directory]
     #[arg(long, global = true)]
     ca: Option<PathBuf>,
 
@@ -108,11 +108,6 @@ impl Node {
         accept(self.send(Method::GET, path, &[], None).await?)
     }
 
-    /// Creates something the node names.
-    pub(crate) async fn post(&self, path: &str, body: &Value) -> Result<Value, BoxError> {
-        accept(self.send(Method::POST, path, &[], Some(body)).await?)
-    }
-
     /// Writes an object, as long as `headers` allow it.
     pub(crate) async fn put(
         &self,
@@ -156,19 +151,9 @@ pub(crate) enum Written {
     Stale,
 }
 
-/// The body of a successful answer, or the error the node gave. Says which
-/// nodes did not confirm a change.
+/// The body of a successful answer, or the error the node gave.
 fn accept(Answer { status, body, .. }: Answer) -> Result<Value, BoxError> {
     if status.is_success() {
-        for missing in body["missing"].as_array().into_iter().flatten() {
-            let (node, reason) = (&missing["node"], &missing["reason"]);
-            let (node, reason) = (node.as_str(), reason.as_str());
-            eprintln!(
-                "warning: saved, but {} has not confirmed it ({}): it receives it once back",
-                node.unwrap_or("a node"),
-                reason.unwrap_or("no reason given")
-            );
-        }
         return Ok(body);
     }
     match body["error"].as_str() {

@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, mpsc, watch};
@@ -150,16 +149,6 @@ const NETWORK_CAUSES: [(&str, &str); 3] = [
     ("close_notify", "the connection was closed without warning"),
     ("failed to lookup address", "cannot resolve the address"),
 ];
-
-/// Why a call between nodes failed. A status displays its causes in their debug
-/// form, so only those are told when there are any.
-pub(crate) fn describe_status(status: &tonic::Status) -> String {
-    let text = match status.source() {
-        Some(source) => describe(source),
-        None => status.message().to_owned(),
-    };
-    reword(&NETWORK_CAUSES, &text).unwrap_or(text)
-}
 
 fn reword(causes: &[(&str, &str)], text: &str) -> Option<String> {
     let found = causes.iter().find(|(cause, _)| text.contains(cause));
@@ -332,8 +321,6 @@ pub(crate) struct Session {
     pub(crate) login: Login,
     /// Longest delay before reconnecting, which can change at any time.
     pub(crate) retry_max: watch::Receiver<Duration>,
-    /// Set while another node owns the target.
-    pub(crate) yielding: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -348,7 +335,6 @@ impl Session {
             connection: Arc::new(Connection::from(target)),
             login: Login::default(),
             retry_max: longest,
-            yielding: Arc::default(),
         };
         Ok((session, retry_max))
     }
@@ -432,9 +418,6 @@ impl Call {
                 backoff.saturate();
             }
             let mut delay = backoff.delay();
-            if self.session.yielding.load(Ordering::SeqCst) {
-                delay = delay.max(defaults::HANDOVER_RETRY);
-            }
             if code == Some(Code::Unauthenticated)
                 && let Credential::Refused { until, .. } = &*self.session.login.lock().await
             {

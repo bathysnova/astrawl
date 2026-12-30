@@ -5,11 +5,6 @@
 //! `/v1/targets/<name>/resolved` shows what a target does once its templates
 //! are applied, and `/v1/status` how the collections go.
 //!
-//! `/v1/nodes` lists the nodes of the cluster and removes them,
-//! `/v1/join-tokens` manages the tokens to join it, and `/v1/api-token` replaces
-//! the token of this API. A change which some nodes did not confirm says so in
-//! `missing`: they receive it later.
-//!
 //! Secrets are never returned: they read `{"sealed": ""}`, which keeps the
 //! stored one when sent back. The token is that of an administrator: it can
 //! point a target anywhere, which then receives its password.
@@ -19,7 +14,6 @@
 //! answers `{"targets": n}`, the number of targets it changed the behaviour of.
 
 mod client;
-mod cluster;
 mod security;
 
 use std::collections::BTreeMap;
@@ -38,9 +32,9 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio::task::JoinError;
 use tokio::time::sleep;
 
-use crate::cluster::Missing;
 use crate::config::{Name, Object, Output, Settings, SubscriptionList, Target};
 use crate::defaults;
 use crate::duration;
@@ -85,7 +79,6 @@ fn router(node: Arc<Node>) -> Router {
     let router = objects::<Target>(router);
     let router = objects::<SubscriptionList>(router);
     let router = objects::<Output>(router);
-    let router = cluster::routes(router);
     router
         .fallback(|| async { ApiError::not_found("no such resource") })
         // Covers the fallback too: nothing answers without the token.
@@ -94,7 +87,6 @@ fn router(node: Arc<Node>) -> Router {
 }
 
 async fn authenticate(State(node): State<Arc<Node>>, request: Request, next: Next) -> Response {
-    // Read each time: it can be replaced, here or on another node.
     let token = node.read(|store| store.cluster().map(|c| c.api_token.clone()));
     let expected = token.map(|token| format!("Bearer {token}"));
     let given = request.headers().get(header::AUTHORIZATION);
@@ -154,61 +146,43 @@ async fn write<T: Object>(
 ) -> Result<Json<Value>, ApiError> {
     let Json(mut object) =
         body.map_err(|rejection| ApiError(StatusCode::BAD_REQUEST, rejection.body_text()))?;
-    let (targets, missing) = node
-        .write(move |store| {
-            let before = store.snapshot();
-            store.try_update(|store, config| {
-                check_version(&headers, store.version::<T>(&name))?;
-                let objects = T::all_mut(config);
-                let old = objects.get_mut(&name).and_then(Object::settings_mut);
-                if let (Some(new), Some(old)) = (object.settings_mut(), old) {
-                    new.restore_secrets(old);
-                }
-                objects.insert(name, object);
-                Ok::<_, ApiError>(())
-            })?;
-            Ok::<_, ApiError>(before.targets_changed(store.config()))
+    let targets = blocking(move || {
+        node.update(|store, config| {
+            check_version(&headers, store.version::<T>(&name))?;
+            let objects = T::all_mut(config);
+            let old = objects.get_mut(&name).and_then(Object::settings_mut);
+            if let (Some(new), Some(old)) = (object.settings_mut(), old) {
+                new.restore_secrets(old);
+            }
+            objects.insert(name, object);
+            Ok(())
         })
-        .await?;
-    let mut answer = json!({ "targets": targets });
-    if !missing.is_empty() {
-        answer["missing"] = json!(missing);
-    }
-    Ok(Json(answer))
+    })
+    .await?;
+    Ok(Json(json!({ "targets": targets })))
 }
 
 async fn delete<T: Object>(
     State(node): State<Arc<Node>>,
     Path(name): Path<Name>,
     headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let ((), missing) = node
-        .write(move |store| {
-            store.try_update(|store, config| {
-                check_version(&headers, store.version::<T>(&name))?;
-                if !T::all(config).contains_key(&name) {
-                    return Err(ApiError::not_found("no such object"));
-                }
-                let users = T::users(config, &name);
-                if !users.is_empty() {
-                    return Err(in_use(T::LABEL, &name, &users));
-                }
-                T::all_mut(config).remove(&name);
-                Ok(())
-            })
+) -> Result<StatusCode, ApiError> {
+    blocking(move || {
+        node.update(|store, config| {
+            check_version(&headers, store.version::<T>(&name))?;
+            if !T::all(config).contains_key(&name) {
+                return Err(ApiError::not_found("no such object"));
+            }
+            let users = T::users(config, &name);
+            if !users.is_empty() {
+                return Err(in_use(T::LABEL, &name, &users));
+            }
+            T::all_mut(config).remove(&name);
+            Ok(())
         })
-        .await?;
-    Ok(confirmed(missing))
-}
-
-/// The answer to a change which returns nothing: empty, unless some nodes did
-/// not confirm it.
-fn confirmed(missing: Vec<Missing>) -> Response {
-    if missing.is_empty() {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        Json(json!({ "missing": missing })).into_response()
-    }
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Why an object cannot be removed yet.
@@ -243,38 +217,16 @@ fn check_version(headers: &HeaderMap, version: Option<Version>) -> Result<(), Ap
     Ok(())
 }
 
-/// How the collections of every node go, by name, and which nodes did not tell.
-/// Results stay apart, so that a target held twice shows twice.
-async fn status(State(node): State<Arc<Node>>) -> Result<Json<Value>, ApiError> {
-    let (this, name) = node.read(|store| {
-        let id = store.node_id().to_owned();
-        let name = store.node(&id).flatten().map(|member| member.name.clone());
-        (id, name.unwrap_or_else(|| "local".to_owned()))
-    });
-    let own = serde_json::to_value(node.status())
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut all = vec![(this, name.clone(), Some(own))];
-    if let Some(peers) = node.peers() {
-        all.extend(peers.statuses().await);
-    }
-    let mut nodes = serde_json::Map::new();
-    let mut unanswered = Vec::new();
-    for (id, name, status) in all {
-        // Names can collide between nodes which were apart.
-        let name = if nodes.contains_key(&name) {
-            format!("{name} ({})", id.get(..6).unwrap_or(&id))
-        } else {
-            name
-        };
-        match status {
-            Some(status) => drop(nodes.insert(name, status)),
-            None => unanswered.push(name),
-        }
-    }
-    unanswered.sort();
-    Ok(Json(
-        json!({ "this": name, "nodes": nodes, "unanswered": unanswered }),
-    ))
+/// Runs a change away from the threads serving requests, as it writes to disk.
+async fn blocking<T: Send + 'static>(
+    change: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let failed = |e: JoinError| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    tokio::task::spawn_blocking(change).await.map_err(failed)?
+}
+
+async fn status(State(node): State<Arc<Node>>) -> Response {
+    Json(node.status()).into_response()
 }
 
 async fn resolved(

@@ -1,7 +1,7 @@
 //! What to collect, from whom, and where to send it.
 //!
-//! These objects are meant to be identical on every node of a cluster: they
-//! never refer to files, environment variables or node-local defaults.
+//! These objects mean the same wherever they are used: they never refer to
+//! files, environment variables or local defaults.
 
 mod object;
 mod resolve;

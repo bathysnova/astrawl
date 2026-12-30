@@ -1,20 +1,18 @@
 //! Keeps the configuration on disk, in a data directory.
 //!
 //! `config.json` holds every object with a version, and a tombstone for the
-//! removed ones, which replication needs. Secrets are encrypted with the key of
+//! removed ones. Secrets are encrypted with the key of
 //! the node. The file is not meant to be edited by hand.
 
 mod crypto;
-mod members;
-mod wire;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +23,6 @@ use crate::config::{
 use crate::identity::Cluster;
 use crate::time::now_millis;
 use crypto::Key;
-pub use members::Member;
 
 /// Version of the layout of `config.json`.
 const FORMAT: u32 = 5;
@@ -33,9 +30,6 @@ const FORMAT: u32 = 5;
 const CONFIG_FILE: &str = "config.json";
 const KEY_FILE: &str = "key";
 const LOCK_FILE: &str = "lock";
-/// Left by a node removed from its cluster.
-const RUNNING_FILE: &str = "running";
-const REMOVED_FILE: &str = "removed";
 /// Where the secrets of [`Store::seal`] are considered to be.
 const FILE_PLACE: &str = "file";
 
@@ -71,24 +65,16 @@ type Objects<T> = BTreeMap<Name, Versioned<T>>;
 /// Versions by kind, then name. Removed objects keep one.
 type Versions = BTreeMap<(&'static str, Name), Version>;
 
-/// Kinds of replicated objects which are not part of the configuration; those of
-/// the configuration are named [`Object::PATH`].
+/// Versions of the CA and token, which are not part of the configuration.
 const CLUSTER: &str = "cluster";
-const NODES: &str = "nodes";
-const JOIN_TOKENS: &str = "join-tokens";
 
-/// Everything which is saved and replicated, replaced as a whole.
+/// Everything which is saved, replaced as a whole.
 #[derive(Clone, Default)]
 struct State {
     /// Shared with readers. Secrets are in clear.
     config: Arc<Config>,
-    /// What the nodes share which is not configuration.
+    /// The CA and the API token.
     cluster: Option<Cluster>,
-    /// Members by node identifier.
-    nodes: BTreeMap<String, Member>,
-    /// Expiry, in milliseconds since the Unix epoch, by hexadecimal hash of the
-    /// secret of the token.
-    join_tokens: BTreeMap<String, u64>,
     /// Of every object of every kind: one without a value was removed.
     versions: Versions,
 }
@@ -139,10 +125,6 @@ struct Document {
     targets: Objects<Target>,
     subscription_lists: Objects<SubscriptionList>,
     outputs: Objects<Output>,
-    #[serde(default)]
-    nodes: Objects<Member>,
-    #[serde(default)]
-    join_tokens: Objects<u64>,
 }
 
 impl Document {
@@ -160,8 +142,6 @@ impl Document {
             targets: saved(&config.targets, Target::PATH, versions),
             subscription_lists: saved(&config.subscription_lists, SubscriptionList::PATH, versions),
             outputs: saved(&config.outputs, Output::PATH, versions),
-            nodes: saved(&state.nodes, NODES, versions),
-            join_tokens: saved(&state.join_tokens, JOIN_TOKENS, versions),
         }
     }
 
@@ -180,8 +160,6 @@ impl Document {
             outputs: loaded(self.outputs, Output::PATH, v),
         };
         let state = State {
-            nodes: loaded(self.nodes, NODES, v),
-            join_tokens: loaded(self.join_tokens, JOIN_TOKENS, v),
             versions,
             ..State::default()
         };
@@ -237,10 +215,6 @@ pub enum StoreError {
     Corrupted(PathBuf, String),
     /// Written by a version of Astrawl using another layout.
     UnsupportedFormat(PathBuf, u32),
-    /// A removed node cannot be written again.
-    RemovedNode,
-    /// The configuration belongs to a cluster, but who this node is was lost.
-    LostIdentity(PathBuf),
     /// There is a configuration, but its key is not there.
     MissingKey(PathBuf),
     /// A secret cannot be decrypted: this is not the key which sealed it.
@@ -266,13 +240,6 @@ impl fmt::Display for StoreError {
                 "{}: format {format} is not one this version reads: recreate the data directory",
                 path.display()
             ),
-            Self::LostIdentity(path) => write!(
-                f,
-                "{} is missing, and with it who this node is: restore it, \
-                 or empty the data directory and join again",
-                path.display()
-            ),
-            Self::RemovedNode => f.write_str("this node was removed from the cluster"),
             Self::MissingKey(path) => write!(f, "the key {} is missing", path.display()),
             Self::WrongKey => f.write_str("the key does not open the secrets"),
             Self::Encryption => f.write_str("cannot encrypt"),
@@ -310,10 +277,6 @@ pub struct Store {
     problems: Vec<Problem>,
     /// Stamped on what is written here.
     node_id: String,
-    /// Objects of other nodes already reported as unreadable.
-    skipped: BTreeSet<String>,
-    /// Of the current state, once asked for.
-    digest: OnceLock<Vec<u8>>,
     /// Locked as long as it is open.
     _lock: File,
 }
@@ -382,8 +345,6 @@ impl Store {
             state,
             problems,
             node_id: String::new(),
-            skipped: BTreeSet::new(),
-            digest: OnceLock::new(),
             _lock: lock,
         })
     }
@@ -391,35 +352,6 @@ impl Store {
     /// Whether a data directory already holds a configuration.
     pub fn exists(directory: &Path) -> bool {
         directory.join(CONFIG_FILE).exists()
-    }
-
-    /// Records that this node was removed from its cluster.
-    pub(crate) fn mark_removed(&self) -> Result<(), StoreError> {
-        self.write_file(REMOVED_FILE, "removed from the cluster\n")
-    }
-
-    /// Records that the node runs. Returns whether it already was recorded so:
-    /// its previous run did not stop cleanly.
-    pub(crate) fn mark_running(&self) -> Result<bool, StoreError> {
-        let unclean = self.read_file(RUNNING_FILE)?.is_some();
-        self.write_file(RUNNING_FILE, "not stopped cleanly if still there\n")?;
-        Ok(unclean)
-    }
-
-    /// Records a clean stop.
-    pub(crate) fn mark_stopped(&self) -> Result<(), StoreError> {
-        let path = self.directory.join(RUNNING_FILE);
-        match fs::remove_file(&path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                Err(StoreError::Io(path, error))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// Whether the node of this data directory was removed from its cluster.
-    pub fn was_removed(directory: &Path) -> bool {
-        directory.join(REMOVED_FILE).exists()
     }
 
     /// Writes the configuration, even empty, if the directory has none yet, and
@@ -441,8 +373,10 @@ impl Store {
     }
 
     /// The identifier of this node, once named.
-    pub(crate) fn node_id(&self) -> &str {
-        &self.node_id
+    /// The highest clock of any object.
+    fn clock(&self) -> u64 {
+        let versions = self.state.versions.values();
+        versions.map(|version| version.clock).max().unwrap_or(0)
     }
 
     /// Later than any version known here.
@@ -451,20 +385,6 @@ impl Store {
             clock: (now_millis() << 16).max(self.clock().saturating_add(1)),
             node: self.node_id.clone(),
         }
-    }
-
-    /// Replaces the token of the API, on this node and, once replicated, on all.
-    pub(crate) fn rotate_api_token(&mut self) -> Result<(), StoreError> {
-        let mut next = self.state.clone();
-        let Some(shared) = &mut next.cluster else {
-            return Ok(());
-        };
-        shared.api_token = Cluster::new_api_token()?;
-        let version = self.next_version();
-        next.versions.insert((CLUSTER, String::new()), version);
-        self.commit(next)?;
-        self.refresh_token();
-        Ok(())
     }
 
     /// What the nodes of the cluster share, once initialized.
@@ -576,7 +496,6 @@ impl Store {
             self.problems = next.config.problems();
         }
         self.state = next;
-        self.digest = OnceLock::new();
         Ok(())
     }
 

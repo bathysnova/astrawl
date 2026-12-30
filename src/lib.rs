@@ -1,8 +1,7 @@
-//! Astrawl, a clustered gNMI collector.
+//! Astrawl, a gNMI collector.
 
 pub mod api;
 mod backoff;
-pub mod cluster;
 pub mod collect;
 pub mod config;
 pub mod connect;
@@ -14,10 +13,7 @@ pub mod output;
 pub mod path;
 pub mod proto;
 pub mod reconcile;
-pub mod serve;
 pub mod store;
-#[cfg(test)]
-mod testing;
 pub mod time;
 
 /// Any error of the crate, for callers which only report it.

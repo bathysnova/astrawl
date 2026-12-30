@@ -7,7 +7,6 @@
 use crate::BoxError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
@@ -80,19 +79,10 @@ impl Collector {
     ///
     /// Outside of a Tokio runtime.
     pub fn apply(&mut self, config: &Config) -> Changes {
-        self.apply_where(config, |_| true)
-    }
-
-    /// Same as [`Collector::apply`], only collecting the targets `collect` keeps.
-    pub(crate) fn apply_where(
-        &mut self,
-        config: &Config,
-        collect: impl Fn(&str) -> bool,
-    ) -> Changes {
         let mut changes = Changes::default();
         let mut previous = std::mem::take(&mut self.targets);
         let mut resolver = config.resolver();
-        for name in config.targets.keys().filter(|name| collect(name)) {
+        for name in config.targets.keys() {
             let running = previous.remove(name);
             let resolved = match resolver.resolve(name) {
                 Ok(resolved) => resolved,
@@ -122,15 +112,6 @@ impl Collector {
             changes.stop(&name, removed.lists);
         }
         changes
-    }
-
-    /// Marks the targets another node owns, whose collections then leave it the
-    /// time to take them over before reconnecting.
-    pub(crate) fn yield_to_others(&self, owned_elsewhere: impl Fn(&str) -> bool) {
-        for (name, target) in &self.targets {
-            let yielding = &target.session.yielding;
-            yielding.store(owned_elsewhere(name), Ordering::SeqCst);
-        }
     }
 
     fn reconcile(

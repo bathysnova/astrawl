@@ -44,12 +44,6 @@ enum Command {
     Output(cli::OutputCommand),
     /// Show what is collected, and what fails
     Status(cli::StatusCommand),
-    /// Show the nodes of the cluster
-    Node(cli::NodeCommand),
-    /// Manage the tokens with which nodes join the cluster
-    JoinToken(cli::JoinTokenCommand),
-    /// Replace the token of the API
-    ApiToken(cli::ApiTokenCommand),
     /// Print the completion script of a shell
     Completion(completion::Args),
 }
@@ -64,9 +58,6 @@ async fn main() -> ExitCode {
         Command::SubscriptionList(command) => cli::subscription_list(command).await,
         Command::Output(command) => cli::output(command).await,
         Command::Status(command) => cli::status(command).await,
-        Command::Node(command) => cli::node(command).await,
-        Command::JoinToken(command) => cli::join_token(command).await,
-        Command::ApiToken(command) => cli::api_token(command).await,
         Command::Completion(args) => completion::run(args, Args::command()),
     };
     match result {

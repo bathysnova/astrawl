@@ -1,4 +1,4 @@
-//! The identity of the cluster and of the node, in its data directory.
+//! The identity of the node, in its data directory.
 
 mod support;
 
@@ -15,7 +15,7 @@ fn file(directory: &Directory, name: &str) -> String {
 }
 
 fn load(directory: &Directory, names: &[String]) -> Identity {
-    Identity::load_or_create(&mut directory.open(), names, None).expect("identity")
+    Identity::load_or_create(&mut directory.open(), names).expect("identity")
 }
 
 fn node_certificate(directory: &Directory) -> Value {
@@ -63,7 +63,7 @@ fn new_names_are_signed_by_the_same_authority() {
 }
 
 #[tokio::test]
-async fn a_client_trusting_another_cluster_is_refused() {
+async fn a_client_trusting_another_node_is_refused() {
     let node = TestNode::start().await;
     let other = TestNode::start().await;
 

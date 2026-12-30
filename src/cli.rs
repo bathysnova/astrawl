@@ -2,7 +2,6 @@
 //! API.
 
 mod client;
-mod cluster;
 pub(crate) mod flags;
 mod render;
 
@@ -23,9 +22,6 @@ use hyper::header;
 use serde_json::{Map, Value, json};
 
 use client::{ApiFlags, Found, Node, Written};
-pub(crate) use cluster::{
-    ApiTokenCommand, JoinTokenCommand, NodeCommand, api_token, join_token, node,
-};
 use flags::{EncodingArg, ModeFlags, TlsFlags};
 use render::Change;
 

@@ -14,8 +14,9 @@ No plugin system and no connector per product. Kafka, InfluxDB or anything else
 is reached through a relay such as Vector or Telegraf, fed by `http`. The price
 is one more process to run for those.
 
-Left out: Prometheus scraping (a port to open and protect on each node, and every
-node to declare in Prometheus) and remote write 2.0, still experimental.
+Left out: Prometheus scraping (a port to open and protect on each collector, and
+every collector to declare in Prometheus) and remote write 2.0, still
+experimental.
 
 ## 2. Configuration
 
@@ -54,17 +55,16 @@ Each network output has its own bounded queue and one sender.
   `4xx` drops the batch and counts it: sending it again cannot succeed.
 - The queue is in memory. A restart loses what it holds.
 - A stop sends what is queued within `--stop-timeout`, and says what is left.
-- `status` shows, for each output of each node: sent, dropped, last error.
+- `status` shows, for each output: sent, dropped, last error.
 
 `stdout` keeps today's behaviour: it never drops, so a blocked reader slows every
-collection, and a broken one stops the node. A network output which fails does
-not stop the node, as the others would fail on the same destination.
+collection, and a broken one stops the collector. A network output which fails
+does not stop it, as the other outputs still work.
 
-**Effect on the cluster.** A handover waits until the initial state is written
-([cluster.md](cluster.md), section 7.2). For a network output, "written" means
-accepted by the destination, and a failing output is not waited for: otherwise no
-target could move while a destination is down. "A drain loses nothing" therefore
-holds only for outputs which answer.
+**Effect on `written`.** For a network output, "written" means accepted by the
+destination: `written` stays false while it fails. An orchestrator moving a target
+waits for it (see [the split plan](split-plan.md), section 3), and decides what
+to do when a destination stays down. The collector only reports.
 
 ## 4. `http`
 
@@ -88,7 +88,7 @@ interfaces_interface_state_counters_in_octets{source="leaf1",interface_name="eth
 
 - Name: the element names joined by `_`, other characters replaced by `_`.
 - Labels: `source` (the target), and `<element>_<key>` for each list key.
-- No node label: a target which moves must stay the same series.
+- No label for the collector: a target which moves must stay the same series.
 - Timestamp of the device, in milliseconds.
 
 ### 5.2 Values
@@ -113,9 +113,9 @@ a new series.
 - **Deletions are ignored.** The series stops and Prometheus forgets it.
 - **`ON_CHANGE` data disappears from queries** after 5 minutes without a change,
   by default. Use `SAMPLE`, or a heartbeat.
-- **During a handover two nodes send the same series.** Prometheus may refuse
-  some samples as out of order, unless an out of order window is configured. To
-  be tested.
+- **While a target moves, two collectors send the same series.** Prometheus may
+  refuse some samples as out of order, unless an out of order window is
+  configured. To be tested.
 - Two subscription lists covering the same path send the same series twice.
 - A Prometheus server only receives with `--web.enable-remote-write-receiver`.
 
@@ -133,4 +133,3 @@ a new series.
 |---|---|
 | The `values` table in the first version? | Yes: without it, interface states are lost |
 | Remote write only, no scraping? | Yes |
-| A handover does not wait for a failing output? | Yes |

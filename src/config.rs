@@ -157,8 +157,8 @@ pub struct Account {
 pub struct Target {
     /// Host name or IP address, without a port. It cannot be inherited.
     pub address: String,
-    /// Templates to inherit from. Should two of them disagree, which only
-    /// concurrent changes can cause, the first one wins.
+    /// Templates to inherit from. They must agree on what the target does
+    /// not set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub templates: Vec<Name>,
     /// Settings of this target, which take precedence over the templates.

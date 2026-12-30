@@ -105,10 +105,6 @@ impl TestNode {
         self.request(Method::PUT, path, Some(body)).await
     }
 
-    pub async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
-        self.request(Method::POST, path, Some(body)).await
-    }
-
     /// How the collections go.
     pub async fn status(&self) -> Value {
         let (status, body) = self.get("/v1/status").await;

@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use crate::collect::{Call, Connection, OnEvent, Session, TargetNotification, Timing};
-use crate::config::{Config, Name, ResolveError, ResolvedSubscriptionList, ResolvedTarget};
+use crate::config::{Config, Name, ResolvedSubscriptionList, ResolvedTarget};
 
 /// What applying a configuration did. A restarted subscription list is both
 /// stopped and started.
@@ -24,8 +24,6 @@ pub struct Changes {
     pub stopped: Vec<(Name, Name)>,
     /// Targets which cannot be collected as configured, and why.
     pub invalid: BTreeMap<Name, BoxError>,
-    /// Targets collected although their templates disagree.
-    pub conflicts: BTreeMap<Name, Vec<ResolveError>>,
 }
 
 /// Collects every target of the last configuration applied.
@@ -71,8 +69,8 @@ impl Collector {
 
     /// Starts, stops and restarts collections to match `config`.
     ///
-    /// An invalid target is stopped, even if it ran before: a node which just
-    /// started could not collect it, and all nodes must behave alike. The other
+    /// An invalid target is stopped, even if it ran before: it would not start
+    /// again after a restart. The other
     /// targets are not affected.
     ///
     /// # Panics
@@ -94,11 +92,6 @@ impl Collector {
                     continue;
                 }
             };
-            if !resolved.conflicts.is_empty() {
-                changes
-                    .conflicts
-                    .insert(name.clone(), resolved.conflicts.clone());
-            }
             match self.reconcile(resolved, running, &mut changes) {
                 Ok(target) => {
                     self.targets.insert(name.clone(), target);

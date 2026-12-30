@@ -123,23 +123,15 @@ fn templates_must_agree_unless_the_target_decides() {
     template(&mut config, "access").encoding = Some(Encoding::Proto);
     template(&mut config, "collect").encoding = Some(Encoding::JsonIetf);
 
-    // Reported, so that writing it is refused, but the first template wins.
     let conflict = ResolveError::Conflict {
         setting: "encoding",
         templates: ["access".to_owned(), "collect".to_owned()],
     };
-    let resolved = config.resolve("leaf").unwrap();
-    assert_eq!(resolved.encoding, Encoding::Proto);
-    assert_eq!(resolved.conflicts, std::slice::from_ref(&conflict));
-    assert!(config.problems().iter().any(|p| p.error == conflict));
-
-    target(&mut config).templates.reverse();
-    assert_eq!(config.resolve("leaf").unwrap().encoding, Encoding::JsonIetf);
+    assert_eq!(config.resolve("leaf"), Err(conflict));
 
     target(&mut config).settings.encoding = Some(Encoding::Json);
     let resolved = config.resolve("leaf").unwrap();
     assert_eq!(resolved.encoding, Encoding::Json);
-    assert!(resolved.conflicts.is_empty());
 }
 
 #[test]

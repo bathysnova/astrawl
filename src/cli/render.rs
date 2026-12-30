@@ -220,20 +220,17 @@ pub(crate) fn status(status: &Value, only: Option<&str>) -> String {
                     "waiting".to_owned()
                 }
             };
-            let mut row = vec![target.clone(), list.clone()];
-            row.extend([last.unwrap_or_else(|| "-".to_owned()), state]);
-            rows.push(row);
+            rows.push(vec![
+                target.clone(),
+                list.clone(),
+                last.unwrap_or_else(|| "-".to_owned()),
+                state,
+            ]);
         }
     }
     let invalid = status["invalid"].as_object().into_iter().flatten();
     for (target, error) in invalid.filter(|(target, _)| wanted(target)) {
         let _ = writeln!(notes, "{target}: not collected: {}", scalar(error));
-    }
-    let warnings = status["warnings"].as_object().into_iter().flatten();
-    for (target, warnings) in warnings.filter(|(target, _)| wanted(target)) {
-        for warning in warnings.as_array().into_iter().flatten() {
-            let _ = writeln!(notes, "{target}: warning: {}", scalar(warning));
-        }
     }
     if rows.is_empty() {
         if !notes.is_empty() {
@@ -244,10 +241,10 @@ pub(crate) fn status(status: &Value, only: Option<&str>) -> String {
             None => "no target yet: add one with astrawl target add\n".to_owned(),
         };
     }
-    rows.sort();
-    let mut titles = vec!["TARGET", "SUBSCRIPTION LIST"];
-    titles.extend(["LAST DATA", "STATE"]);
-    let mut out = table(&titles, &rows);
+    let mut out = table(
+        &["TARGET", "SUBSCRIPTION LIST", "LAST DATA", "STATE"],
+        &rows,
+    );
     let _ = writeln!(out, "{ok} ok, {failing} failing, {waiting} waiting");
     out + &notes
 }

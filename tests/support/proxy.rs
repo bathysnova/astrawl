@@ -13,7 +13,6 @@ use tokio::task::JoinHandle;
 pub struct Proxy {
     addr: SocketAddr,
     freeze: watch::Sender<()>,
-    cut: Arc<AtomicBool>,
     server: JoinHandle<()>,
 }
 
@@ -35,13 +34,11 @@ impl Proxy {
         let addr = listener.local_addr().expect("proxy address");
         let (freeze, _) = watch::channel(());
         let sender = freeze.clone();
-        let cut = Arc::new(AtomicBool::new(false));
-        let down = cut.clone();
         let server = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 // Subscribed now, so that only later freezes apply.
                 let frozen = sender.subscribe();
-                if stuck.swap(false, Ordering::SeqCst) || down.load(Ordering::SeqCst) {
+                if stuck.swap(false, Ordering::SeqCst) {
                     tokio::spawn(async move {
                         let _open = client;
                         std::future::pending::<()>().await;
@@ -54,7 +51,6 @@ impl Proxy {
         Self {
             addr,
             freeze,
-            cut,
             server,
         }
     }
@@ -67,17 +63,6 @@ impl Proxy {
     /// Stops forwarding on the current connections. New ones work normally.
     pub fn freeze(&self) {
         self.freeze.send_replace(());
-    }
-
-    /// Stops forwarding altogether, until [`Self::restore`].
-    pub fn cut(&self) {
-        self.cut.store(true, Ordering::SeqCst);
-        self.freeze();
-    }
-
-    /// Relays new connections again: those cut stay silent.
-    pub fn restore(&self) {
-        self.cut.store(false, Ordering::SeqCst);
     }
 }
 

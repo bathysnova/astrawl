@@ -236,7 +236,6 @@ fn a_completion_script_is_printed_without_the_environment() {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_astrawl"))
             .args(["completion", shell])
             .env("ASTRAWL_TOKEN", "not-to-be-printed")
-            .env("ASTRAWL_JOIN", "nor-this-one")
             .output()
             .expect("run astrawl");
         let script = String::from_utf8(output.stdout).expect("text");
@@ -244,6 +243,5 @@ fn a_completion_script_is_printed_without_the_environment() {
         assert!(output.status.success(), "{shell}");
         assert!(script.contains("subscription-list"), "{shell}");
         assert!(!script.contains("not-to-be-printed"), "{shell}");
-        assert!(!script.contains("nor-this-one"), "{shell}");
     }
 }

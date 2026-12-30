@@ -29,8 +29,6 @@ pub struct ResolvedTarget {
     pub retry_max: Duration,
     /// Never empty, sorted by name.
     pub subscription_lists: Vec<ResolvedSubscriptionList>,
-    /// Settings on which templates disagree, the first one having won.
-    pub conflicts: Vec<ResolveError>,
 }
 
 /// A subscription list of a given target.
@@ -62,8 +60,7 @@ pub enum ResolveError {
         /// The missing name.
         name: Name,
     },
-    /// Two templates disagree, and the target does not settle it. Refused when
-    /// configured, but not a reason to stop collecting.
+    /// Two templates disagree, and the target does not settle it.
     Conflict {
         /// The setting they define differently.
         setting: &'static str,
@@ -158,13 +155,13 @@ impl<'a> Layers<'a> {
         }
     }
 
-    /// The value of a setting: the target's own, else the one of its first
-    /// template which has it. Templates disagreeing with it are reported.
+    /// The value of a setting: the target's own, else the one its templates
+    /// agree on.
     fn value<T: PartialEq + Clone>(
         &self,
         setting: &'static str,
         get: impl Fn(&Settings) -> &Option<T>,
-        conflicts: &mut Vec<ResolveError>,
+        errors: &mut Vec<ResolveError>,
     ) -> Option<T> {
         if let Some(own) = get(self.own) {
             return Some(own.clone());
@@ -175,7 +172,7 @@ impl<'a> Layers<'a> {
             .filter_map(|&(name, settings)| Some((name, get(settings).as_ref()?)));
         let (first, value) = set.next()?;
         if let Some((second, _)) = set.find(|&(_, other)| other != value) {
-            conflicts.push(ResolveError::Conflict {
+            errors.push(ResolveError::Conflict {
                 setting,
                 templates: [first.clone(), second.clone()],
             });
@@ -195,9 +192,6 @@ impl<'a> Layers<'a> {
 
 impl Config {
     /// Computes what a target does, or why it cannot be collected.
-    ///
-    /// Templates which disagree do not prevent it: see
-    /// [`ResolvedTarget::conflicts`].
     pub fn resolve(&self, target_name: &str) -> Result<ResolvedTarget, ResolveError> {
         self.resolver().resolve(target_name)
     }
@@ -249,15 +243,14 @@ impl Resolver<'_> {
             return Err(vec![ResolveError::UnknownTarget(target_name.to_owned())]);
         };
         let mut errors = Vec::new();
-        let mut conflicts = Vec::new();
         let layers = Layers::new(config, target, &mut errors);
 
-        let port = layers.value("port", |s| &s.port, &mut conflicts);
+        let port = layers.value("port", |s| &s.port, &mut errors);
         let transport = layers
-            .value("transport", |s| &s.transport, &mut conflicts)
+            .value("transport", |s| &s.transport, &mut errors)
             .unwrap_or(defaults::TRANSPORT);
         errors.extend(self.transport_errors(&transport));
-        let credentials = layers.value("credentials", |s| &s.credentials, &mut conflicts);
+        let credentials = layers.value("credentials", |s| &s.credentials, &mut errors);
         if credentials
             .as_ref()
             .is_some_and(|account| account.password.expose().is_none())
@@ -292,10 +285,10 @@ impl Resolver<'_> {
             join(&target.address, port.unwrap_or(defaults::PORT)),
         );
         let encoding = layers
-            .value("encoding", |s| &s.encoding, &mut conflicts)
+            .value("encoding", |s| &s.encoding, &mut errors)
             .unwrap_or(defaults::ENCODING);
         let retry_max = layers
-            .value("retry_max", |s| &s.retry_max, &mut conflicts)
+            .value("retry_max", |s| &s.retry_max, &mut errors)
             .unwrap_or(defaults::RETRY_MAX);
         keep(&mut errors, check_retry_max(retry_max));
 
@@ -308,12 +301,8 @@ impl Resolver<'_> {
                 encoding,
                 retry_max,
                 subscription_lists,
-                conflicts,
             }),
-            _ => {
-                errors.append(&mut conflicts);
-                Err(errors)
-            }
+            _ => Err(errors),
         }
     }
 
@@ -484,10 +473,7 @@ impl Config {
             report(format!("subscription list {name}"), errors);
         }
         for name in self.targets.keys() {
-            let errors = match resolver.evaluate(name) {
-                Ok(resolved) => resolved.conflicts,
-                Err(errors) => errors,
-            };
+            let errors = resolver.evaluate(name).err().unwrap_or_default();
             report(format!("target {name}"), errors);
         }
         problems

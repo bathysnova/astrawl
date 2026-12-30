@@ -143,21 +143,12 @@ pub fn describe(error: &(dyn Error + 'static)) -> String {
     }
 }
 
-/// Usual failures to reach anyone, whose causes are obscure.
-const NETWORK_CAUSES: [(&str, &str); 3] = [
-    ("Connection refused", "connection refused"),
-    ("close_notify", "the connection was closed without warning"),
-    ("failed to lookup address", "cannot resolve the address"),
-];
-
-fn reword(causes: &[(&str, &str)], text: &str) -> Option<String> {
-    let found = causes.iter().find(|(cause, _)| text.contains(cause));
-    found.map(|(_, plain)| (*plain).to_owned())
-}
-
-/// Rewords the usual failures to reach a target.
+/// Rewords the usual failures to reach a target, whose causes are obscure.
 fn explain(text: String) -> String {
-    const CAUSES: [(&str, &str); 3] = [
+    const CAUSES: [(&str, &str); 6] = [
+        ("Connection refused", "connection refused"),
+        ("close_notify", "the connection was closed without warning"),
+        ("failed to lookup address", "cannot resolve the address"),
         (
             "InvalidContentType",
             "the target does not speak TLS: see --insecure",
@@ -171,8 +162,8 @@ fn explain(text: String) -> String {
             "the target certificate is signed by an unknown authority: see --tls-ca",
         ),
     ];
-    if let Some(plain) = reword(&NETWORK_CAUSES, &text).or_else(|| reword(&CAUSES, &text)) {
-        plain
+    if let Some((_, plain)) = CAUSES.iter().find(|(cause, _)| text.contains(cause)) {
+        (*plain).to_owned()
     } else if text.contains("not valid for name") {
         format!("{text}: see --tls-server-name")
     } else {
@@ -722,7 +713,6 @@ mod tests {
             encoding: defaults::ENCODING,
             retry_max: defaults::RETRY_MAX,
             subscription_lists,
-            conflicts: Vec::new(),
         }
     }
 

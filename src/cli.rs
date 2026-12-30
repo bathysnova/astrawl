@@ -44,7 +44,7 @@ enum TargetAction {
         name: String,
         /// Host name or IP address, without a port
         address: String,
-        /// Template to inherit from, may be repeated; the first wins a conflict
+        /// Template to inherit from, may be repeated
         #[arg(long = "template", value_name = "NAME")]
         templates: Vec<String>,
         #[command(flatten)]
@@ -57,7 +57,7 @@ enum TargetAction {
         /// Host name or IP address, without a port
         #[arg(long)]
         address: Option<String>,
-        /// Template to inherit from, may be repeated; the first wins a conflict
+        /// Template to inherit from, may be repeated
         #[arg(long = "template", value_name = "NAME")]
         templates: Vec<String>,
         #[command(flatten)]

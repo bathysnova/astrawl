@@ -54,10 +54,11 @@ pub async fn serve(
 ) -> io::Result<()> {
     let listener = security::TlsListener::new(listener, identity)?;
     let (stopping, stopped) = oneshot::channel();
-    let server = axum::serve(listener, router(node)).with_graceful_shutdown(async move {
-        shutdown.await;
-        let _ = stopping.send(());
-    });
+    let server =
+        axum::serve(listener, router(node, &identity.token)).with_graceful_shutdown(async move {
+            shutdown.await;
+            let _ = stopping.send(());
+        });
     tokio::select! {
         served = server.into_future() => served,
         // A client which never finishes its request must not hold the node.
@@ -71,7 +72,7 @@ pub async fn serve(
     }
 }
 
-fn router(node: Arc<Node>) -> Router {
+fn router(node: Arc<Node>, token: &str) -> Router {
     let router = Router::new()
         .route("/v1/status", get(status))
         .route("/v1/targets/{name}/resolved", get(resolved));
@@ -79,18 +80,17 @@ fn router(node: Arc<Node>) -> Router {
     let router = objects::<Target>(router);
     let router = objects::<SubscriptionList>(router);
     let router = objects::<Output>(router);
+    let authorization: Arc<str> = format!("Bearer {token}").into();
     router
         .fallback(|| async { ApiError::not_found("no such resource") })
         // Covers the fallback too: nothing answers without the token.
-        .layer(middleware::from_fn_with_state(node.clone(), authenticate))
+        .layer(middleware::from_fn_with_state(authorization, authenticate))
         .with_state(node)
 }
 
-async fn authenticate(State(node): State<Arc<Node>>, request: Request, next: Next) -> Response {
-    let token = node.read(|store| store.cluster().map(|c| c.api_token.clone()));
-    let expected = token.map(|token| format!("Bearer {token}"));
+async fn authenticate(State(expected): State<Arc<str>>, request: Request, next: Next) -> Response {
     let given = request.headers().get(header::AUTHORIZATION);
-    let allowed = given.zip(expected).is_some_and(|(given, expected)| {
+    let allowed = given.is_some_and(|given| {
         // Does not leak through timing how much of the token is right.
         verify_slices_are_equal(given.as_bytes(), expected.as_bytes()).is_ok()
     });
@@ -269,7 +269,6 @@ async fn resolved(
         "encoding": target.encoding.as_str_name(),
         "retry_max": duration::format(target.retry_max),
         "subscription_lists": lists,
-        "conflicts": target.conflicts.iter().map(ToString::to_string).collect::<Vec<_>>(),
     })))
 }
 

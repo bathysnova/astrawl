@@ -44,8 +44,6 @@ pub struct Status {
     pub targets: BTreeMap<Name, BTreeMap<Name, Collection>>,
     /// Targets which cannot be collected as configured, and why.
     pub invalid: BTreeMap<Name, String>,
-    /// Targets collected although their templates disagree, and on what.
-    pub warnings: BTreeMap<Name, Vec<String>>,
 }
 
 struct State {
@@ -199,7 +197,6 @@ impl Node {
             started,
             stopped,
             invalid,
-            conflicts,
         } = collector.apply(store.config());
         for (target, list) in stopped {
             if let Some(lists) = status.targets.get_mut(&target) {
@@ -217,25 +214,13 @@ impl Node {
             .into_iter()
             .map(|(target, error)| (target, error.to_string()))
             .collect();
-        let warnings: BTreeMap<_, Vec<_>> = conflicts
-            .into_iter()
-            .map(|(target, found)| (target, found.iter().map(ToString::to_string).collect()))
-            .collect();
         // Only what changed, not to repeat everything at each write.
         for (target, error) in &invalid {
             if status.invalid.get(target) != Some(error) {
                 eprintln!("{target}: not collected: {error}");
             }
         }
-        for (target, found) in &warnings {
-            if status.warnings.get(target) != Some(found) {
-                for warning in found {
-                    eprintln!("{target}: {warning}; the first one wins");
-                }
-            }
-        }
         status.invalid = invalid;
-        status.warnings = warnings;
     }
 }
 

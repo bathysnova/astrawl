@@ -372,7 +372,6 @@ impl Store {
         self.node_id = id.to_owned();
     }
 
-    /// The identifier of this node, once named.
     /// The highest clock of any object.
     fn clock(&self) -> u64 {
         let versions = self.state.versions.values();
@@ -433,8 +432,8 @@ impl Store {
     /// Applies a change and saves it, entirely or not at all.
     ///
     /// Refused if it introduces a problem, such as removing an object still in
-    /// use. Problems already there, which concurrent changes on two nodes could
-    /// cause, do not block other changes.
+    /// use. Problems already there, which an older version could have accepted,
+    /// do not block other changes.
     pub fn update(&mut self, change: impl FnOnce(&mut Config)) -> Result<(), StoreError> {
         self.try_update(|_, config| {
             change(config);

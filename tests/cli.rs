@@ -229,3 +229,21 @@ async fn a_change_is_shown_without_secrets_and_keeps_the_mode() {
     let again = cli.ok("template set lab --retry-max 1m30s").await;
     assert_eq!(again, "template lab unchanged\n");
 }
+
+#[test]
+fn a_completion_script_is_printed_without_the_environment() {
+    for shell in ["bash", "zsh", "fish"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_astrawl"))
+            .args(["completion", shell])
+            .env("ASTRAWL_TOKEN", "not-to-be-printed")
+            .env("ASTRAWL_JOIN", "nor-this-one")
+            .output()
+            .expect("run astrawl");
+        let script = String::from_utf8(output.stdout).expect("text");
+
+        assert!(output.status.success(), "{shell}");
+        assert!(script.contains("subscription-list"), "{shell}");
+        assert!(!script.contains("not-to-be-printed"), "{shell}");
+        assert!(!script.contains("nor-this-one"), "{shell}");
+    }
+}

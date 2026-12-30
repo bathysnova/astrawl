@@ -13,6 +13,7 @@ aws-lc-rs = "1.20.0"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+clap_complete = "4.6.12"
 hyper = { version = "1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 prost = "0.14.6"

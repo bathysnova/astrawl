@@ -1,6 +1,7 @@
 //! Command line entry point.
 
 mod cli;
+mod completion;
 mod start;
 mod subscribe;
 
@@ -8,7 +9,7 @@ use std::process::ExitCode;
 
 use astrawl::BoxError;
 use astrawl::collect::describe;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(
@@ -49,6 +50,8 @@ enum Command {
     JoinToken(cli::JoinTokenCommand),
     /// Replace the token of the API
     ApiToken(cli::ApiTokenCommand),
+    /// Print the completion script of a shell
+    Completion(completion::Args),
 }
 
 #[tokio::main]
@@ -64,6 +67,7 @@ async fn main() -> ExitCode {
         Command::Node(command) => cli::node(command).await,
         Command::JoinToken(command) => cli::join_token(command).await,
         Command::ApiToken(command) => cli::api_token(command).await,
+        Command::Completion(args) => completion::run(args, Args::command()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

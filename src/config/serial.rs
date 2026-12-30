@@ -1,29 +1,34 @@
 //! How the types which serde cannot derive are written.
 
-/// A duration, written as nanoseconds. Also read from a text such as `30s`, for
-/// configurations written by hand.
+/// A duration, written as a text such as `30s`. A number is refused: nothing
+/// would tell its unit, and `10` meant as seconds would be nanoseconds.
 pub(super) mod duration {
+    use std::fmt;
     use std::time::Duration;
 
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use serde::de::{Error, Visitor};
+    use serde::{Deserializer, Serializer};
 
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Written {
-        Nanoseconds(u64),
-        Text(String),
+    struct Text;
+
+    impl Visitor<'_> for Text {
+        type Value = Duration;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a duration with its unit, such as \"30s\"")
+        }
+
+        fn visit_str<E: Error>(self, text: &str) -> Result<Duration, E> {
+            crate::duration::parse(text).map_err(E::custom)
+        }
     }
 
     pub fn serialize<S: Serializer>(value: &Duration, to: S) -> Result<S::Ok, S::Error> {
-        // gNMI intervals are 64-bit nanoseconds.
-        to.serialize_u64(crate::duration::nanos(*value))
+        to.serialize_str(&crate::duration::format(*value))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Duration, D::Error> {
-        match Written::deserialize(from)? {
-            Written::Nanoseconds(nanos) => Ok(Duration::from_nanos(nanos)),
-            Written::Text(text) => crate::duration::parse(&text).map_err(D::Error::custom),
-        }
+        from.deserialize_str(Text)
     }
 }
 

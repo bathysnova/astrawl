@@ -86,9 +86,8 @@ pub(crate) async fn node(command: NodeCommand) -> Result<(), BoxError> {
             .map(|(id, node)| {
                 let text = |field: &str| node[field].as_str().unwrap_or("-").to_owned();
                 let mut state = text("state");
-                if let Some(silent) = node["silent"].as_u64() {
-                    let silent = Duration::from_secs(Duration::from_nanos(silent).as_secs());
-                    state = format!("{state} {}", duration::format(silent));
+                if let Some(silent) = node["silent"].as_str() {
+                    state = format!("{state} {silent}");
                 }
                 if node["duplicated"] == true {
                     state.push_str(", duplicated");
@@ -121,7 +120,7 @@ pub(crate) async fn join_token(command: JoinTokenCommand) -> Result<(), BoxError
     let api = Node::new(&command.api)?;
     let text = match command.action {
         JoinTokenAction::Create { ttl } => {
-            let ttl = ttl.map(|ttl| u64::try_from(ttl.as_nanos()).unwrap_or(u64::MAX));
+            let ttl = ttl.map(duration::format);
             let created = api.post("/v1/join-tokens", &json!({ "ttl": ttl })).await?;
             if command.api.json {
                 render::json(&created)

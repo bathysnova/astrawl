@@ -94,18 +94,8 @@ fn write_value(out: &mut String, key: &str, value: &Value, depth: usize) {
             let _ = writeln!(out, "{label}{}", items.join(", "));
         }
         _ => {
-            let _ = writeln!(out, "{label}{}", leaf(key, value));
+            let _ = writeln!(out, "{label}{}", scalar(value));
         }
-    }
-}
-
-/// A single value, with durations readable.
-fn leaf(key: &str, value: &Value) -> String {
-    match value.as_u64() {
-        Some(nanos) if key.ends_with("_interval") || key == "retry_max" => {
-            duration::format(Duration::from_nanos(nanos))
-        }
-        _ => scalar(value),
     }
 }
 
@@ -147,7 +137,7 @@ pub(crate) fn changes(before: &Value, after: &Value) -> Vec<Change> {
                         let items = value.as_array().into_iter().flatten();
                         items.map(scalar).collect::<Vec<_>>().join(", ")
                     }
-                    name => leaf(name, value),
+                    _ => scalar(value),
                 })
             };
             Change {
@@ -155,11 +145,6 @@ pub(crate) fn changes(before: &Value, after: &Value) -> Vec<Change> {
                 from: text(&before),
                 to: text(&after),
             }
-        })
-        // `90s` sent for a stored number of nanoseconds reads the same: only
-        // what is never shown can change without its text changing.
-        .filter(|change| {
-            change.from != change.to || matches!(change.from.as_deref(), Some("<hidden>" | "<PEM>"))
         })
         .collect()
 }

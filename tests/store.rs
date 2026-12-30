@@ -255,9 +255,9 @@ fn objects_are_written_with_protobuf_names() {
         "paths": ["/system"],
         "origin": "openconfig",
         "mode": {"STREAM": {"SAMPLE": {
-            "sample_interval": 500_000_000,
+            "sample_interval": "500ms",
             "suppress_redundant": true,
-            "heartbeat_interval": 60_000_000_000_u64,
+            "heartbeat_interval": "1m",
         }}},
         "updates_only": true,
     });
@@ -271,6 +271,15 @@ fn durations_written_by_hand_are_accepted() {
     let settings: Settings = serde_json::from_str(r#"{"retry_max": "1m30s"}"#).unwrap();
 
     assert_eq!(settings.retry_max, Some(Duration::from_secs(90)));
+}
+
+#[test]
+fn a_duration_without_its_unit_is_refused() {
+    for written in [r#"{"retry_max": 10}"#, r#"{"retry_max": "10"}"#] {
+        let error = serde_json::from_str::<Settings>(written).unwrap_err();
+
+        assert!(error.to_string().contains("30s"), "{error}");
+    }
 }
 
 #[test]

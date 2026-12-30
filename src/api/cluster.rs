@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use super::{ApiError, confirmed};
 use crate::cluster::{Health, JoinToken};
 use crate::defaults;
+use crate::duration;
 use crate::node::Node;
 use crate::store::Store;
 use crate::time::now_millis;
@@ -69,8 +70,8 @@ async fn nodes(State(node): State<Arc<Node>>) -> Json<Value> {
             };
             described["state"] = json!(state);
             if let Some(silent) = silent {
-                // In nanoseconds, as every duration.
-                described["silent"] = json!(u64::try_from(silent.as_nanos()).unwrap_or(u64::MAX));
+                let silent = Duration::from_secs(silent.as_secs());
+                described["silent"] = json!(duration::format(silent));
             }
             if duplicated {
                 described["duplicated"] = json!(true);
@@ -152,8 +153,8 @@ async fn tokens(State(node): State<Arc<Node>>) -> Json<Value> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewToken {
-    /// In nanoseconds, as every duration.
-    ttl: Option<u64>,
+    /// A duration such as `1h`.
+    ttl: Option<String>,
 }
 
 async fn create_token(
@@ -162,7 +163,11 @@ async fn create_token(
 ) -> Result<Json<Value>, ApiError> {
     let Json(NewToken { ttl }) =
         body.map_err(|rejection| ApiError(StatusCode::BAD_REQUEST, rejection.body_text()))?;
-    let ttl = ttl.map_or(defaults::JOIN_TOKEN_TTL, Duration::from_nanos);
+    let ttl = ttl
+        .map(|text| duration::parse(&text))
+        .transpose()
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error.to_string()))?
+        .unwrap_or(defaults::JOIN_TOKEN_TTL);
     if ttl.is_zero() {
         let message = "a token needs some time to be used".to_owned();
         return Err(ApiError(StatusCode::BAD_REQUEST, message));

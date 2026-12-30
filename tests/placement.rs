@@ -31,7 +31,7 @@ async fn collecting(fakes: &[FakeTarget]) -> TestNode {
         "transport": "plaintext",
         "outputs": ["out"],
         "subscription_lists": ["system"],
-        "retry_max": 1_000_000_000,
+        "retry_max": "1s",
     });
     put("/v1/templates/lab", template).await;
     for i in 0..TARGETS {
@@ -192,7 +192,7 @@ async fn a_subscription_list_the_device_refuses_does_not_hold_a_target_back() {
         "transport": "plaintext",
         "outputs": ["out"],
         "subscription_lists": ["system", "refused"],
-        "retry_max": 1_000_000_000,
+        "retry_max": "1s",
     });
     let (status, answer) = first.put("/v1/templates/lab", template).await;
     assert_eq!(status, StatusCode::OK, "{answer}");

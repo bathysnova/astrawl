@@ -131,7 +131,7 @@ async fn a_change_keeps_what_it_does_not_name() {
     cli.ok("template set lab --retry-max 1m30s").await;
 
     let template = cli.json("template show lab").await;
-    assert_eq!(template["retry_max"], json!(90_000_000_000_u64));
+    assert_eq!(template["retry_max"], json!("1m30s"));
     assert_eq!(template["credentials"]["username"], json!(USERNAME));
     let shown = cli.ok("template show lab").await;
     assert!(shown.contains("password: <hidden>"), "{shown}");
@@ -147,7 +147,7 @@ async fn a_change_keeps_what_it_does_not_name() {
     // The mode was not mentioned, so it stays.
     assert_eq!(
         list["mode"]["STREAM"]["SAMPLE"]["sample_interval"],
-        json!(20_000_000)
+        json!("20ms")
     );
 }
 

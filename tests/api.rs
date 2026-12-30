@@ -164,7 +164,7 @@ async fn secrets_are_not_returned_and_survive_being_sent_back() {
     })
     .await;
     let (_, resolved) = node.get("/v1/targets/leaf/resolved").await;
-    assert_eq!(resolved["retry_max"], json!(1_000_000_000_u64));
+    assert_eq!(resolved["retry_max"], json!("1s"));
     assert_eq!(resolved["username"], json!(USERNAME));
 }
 

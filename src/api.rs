@@ -43,7 +43,7 @@ use tokio::time::sleep;
 use crate::cluster::Missing;
 use crate::config::{Name, Object, Output, Settings, SubscriptionList, Target};
 use crate::defaults;
-use crate::duration::nanos;
+use crate::duration;
 use crate::node::Node;
 use crate::store::{StoreError, Version};
 
@@ -315,7 +315,7 @@ async fn resolved(
         "transport": transport,
         "username": target.credentials.map(|c| c.username),
         "encoding": target.encoding.as_str_name(),
-        "retry_max": nanos(target.retry_max),
+        "retry_max": duration::format(target.retry_max),
         "subscription_lists": lists,
         "conflicts": target.conflicts.iter().map(ToString::to_string).collect::<Vec<_>>(),
     })))

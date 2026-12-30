@@ -28,7 +28,7 @@ use crypto::Key;
 pub use members::Member;
 
 /// Version of the layout of `config.json`.
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 
 const CONFIG_FILE: &str = "config.json";
 const KEY_FILE: &str = "key";

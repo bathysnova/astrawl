@@ -522,7 +522,7 @@ impl<T: Object> Objects<T> {
         let Found { etag, mut body } = found.ok_or_else(|| self.missing(name))?;
         let before = body.clone();
         change(&mut body)?;
-        // Compared as displayed: `90s` and its nanoseconds are the same.
+        // Compared as displayed, so that secrets sent back hidden do not count.
         let changes = render::changes(&before, &body);
         if changes.is_empty() {
             return self.done(name, "unchanged", &[], None);

@@ -739,7 +739,7 @@ about 5 MB for 10,000 targets of 500 bytes.
 
 | File | Content | Replicated |
 |---|---|---|
-| `config.json` | Every replicated object, secrets sealed. Format 4 | Yes |
+| `config.json` | Every replicated object, secrets sealed. Format 5 | Yes |
 | `node.json` | Below | Never |
 | `key` | Seals the secrets of this node | Never |
 | `running` | There while the node runs: still there after a crash | Never |

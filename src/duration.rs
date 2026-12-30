@@ -1,7 +1,7 @@
 //! Durations as users write them.
 //!
-//! In code they are [`Duration`]s; wherever they are stored as numbers, those
-//! are nanoseconds, as in the gNMI protobuf.
+//! In code they are [`Duration`]s; the API and the saved files write them as
+//! texts such as `30s`. gNMI itself counts nanoseconds.
 
 use std::time::Duration;
 

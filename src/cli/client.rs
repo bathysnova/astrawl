@@ -1,4 +1,4 @@
-//! Finds the node to talk to, and what to do with its answers.
+//! Finds the collector to talk to, and what to do with its answers.
 
 use std::path::PathBuf;
 
@@ -14,19 +14,19 @@ use super::flags::read;
 /// Environment variable holding the token, instead of a file.
 const TOKEN_VARIABLE: &str = "ASTRAWL_TOKEN";
 
-/// Which node to talk to. On the machine of a node, nothing needs to be given.
+/// Which collector to talk to. On the machine of a collector, nothing needs to be given.
 #[derive(clap::Args)]
-#[command(next_help_heading = "Node")]
+#[command(next_help_heading = "Collector")]
 pub(crate) struct ApiFlags {
-    /// Data directory of the local node, holding its certificate and token
+    /// Data directory of the local collector, holding its certificate and token
     #[arg(long, global = true, env = "ASTRAWL_DATA_DIR", default_value = defaults::DATA_DIR)]
     data_dir: PathBuf,
 
-    /// Node to talk to, as host:port [default: the local one, on port 7443]
+    /// Collector to talk to, as host:port [default: the local one, on port 7443]
     #[arg(long, global = true, env = "ASTRAWL_SERVER")]
     server: Option<String>,
 
-    /// Certificate of the node [default: `api.crt` in the data directory]
+    /// Certificate of the collector [default: `api.crt` in the data directory]
     #[arg(long, global = true)]
     ca: Option<PathBuf>,
 
@@ -53,12 +53,12 @@ impl Node {
             .clone()
             .unwrap_or_else(|| defaults::API_LISTEN.to_string());
         let local = |file: &str| flags.data_dir.join(file);
-        let hint = "on another machine than the node, use --server, --ca and --token-file";
+        let hint = "on another machine than the collector, use --server, --ca and --token-file";
         let ca = flags.ca.clone().unwrap_or_else(|| local(CERTIFICATE_FILE));
         if flags.ca.is_none() && matches!(ca.try_exists(), Ok(false)) {
             let directory = flags.data_dir.display();
             return Err(format!(
-                "no node in {directory}: start one with \"astrawl start --init\", \
+                "no collector in {directory}: start one with \"astrawl start --init\", \
                  or reach another with --server, --ca and --token-file"
             )
             .into());
@@ -88,7 +88,7 @@ impl Node {
         let answer = self.client.send(method, path, headers, body).await?;
         if answer.status == StatusCode::UNAUTHORIZED {
             let source = &self.source;
-            return Err(format!("the node refused the token of {source}").into());
+            return Err(format!("the collector refused the token of {source}").into());
         }
         Ok(answer)
     }
@@ -151,13 +151,13 @@ pub(crate) enum Written {
     Stale,
 }
 
-/// The body of a successful answer, or the error the node gave.
+/// The body of a successful answer, or the error the collector gave.
 fn accept(Answer { status, body, .. }: Answer) -> Result<Value, BoxError> {
     if status.is_success() {
         return Ok(body);
     }
     match body["error"].as_str() {
         Some(error) => Err(error.into()),
-        None => Err(format!("the node answered {status}").into()),
+        None => Err(format!("the collector answered {status}").into()),
     }
 }

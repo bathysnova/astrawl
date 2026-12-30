@@ -1,4 +1,4 @@
-//! Calls the API of a node.
+//! Calls the API of a collector.
 
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ use crate::defaults;
 /// Largest answer accepted.
 const MAX_ANSWER: usize = 16 * 1024 * 1024;
 
-/// What a node answered.
+/// What a collector answered.
 pub struct Answer {
     /// HTTP status.
     pub status: StatusCode,
@@ -31,7 +31,7 @@ pub struct Answer {
     pub body: Value,
 }
 
-/// A client of the API of one node.
+/// A client of the API of one collector.
 pub struct Client {
     server: String,
     name: ServerName<'static>,
@@ -40,7 +40,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// A client of the node at `server` (`host:port`), trusting only
+    /// A client of the collector at `server` (`host:port`), trusting only
     /// `certificate` (PEM).
     pub fn new(server: &str, certificate: &str, token: &str) -> Result<Self, BoxError> {
         let (host, _) = server
@@ -84,7 +84,7 @@ impl Client {
                 .header(header::HOST, &self.server)
                 .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
                 .header(header::CONTENT_TYPE, "application/json")
-                // One request per connection, so that the node can stop at once.
+                // One request per connection, so that the collector can stop at once.
                 .header(header::CONNECTION, "close");
             for (name, value) in headers {
                 request = request.header(name, *value);
@@ -106,11 +106,11 @@ impl Client {
                 let reason = if text.contains("Connection refused") {
                     "connection refused: is it running?"
                 } else if text.contains("BadSignature") || text.contains("UnknownIssuer") {
-                    "the certificate given is not the one of this node"
+                    "the certificate given is not the one of this collector"
                 } else {
                     &text
                 };
-                format!("cannot reach the node at {}: {reason}", self.server).into()
+                format!("cannot reach the collector at {}: {reason}", self.server).into()
             })
     }
 }

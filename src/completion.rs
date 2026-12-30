@@ -17,7 +17,7 @@ pub(crate) struct Args {
 
 /// Prints the completion script of `command`, the whole command line.
 ///
-/// Names which only the node knows, such as those of targets, are not completed.
+/// Names which only the collector knows, such as those of targets, are not completed.
 pub(crate) fn run(args: Args, mut command: clap::Command) -> Result<(), BoxError> {
     // Written at once, as the generator panics if the reader goes away.
     let mut script = Vec::new();

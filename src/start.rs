@@ -1,4 +1,4 @@
-//! `astrawl start`: a node serving its API until it is told to stop.
+//! `astrawl start`: a collector serving its API until it is told to stop.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use tokio::sync::{oneshot, watch};
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// Directory holding the configuration of the node
+    /// Directory holding the configuration of the collector
     #[arg(long, env = "ASTRAWL_DATA_DIR", default_value = defaults::DATA_DIR)]
     data_dir: PathBuf,
 
@@ -30,7 +30,7 @@ pub(crate) struct Args {
     #[arg(long, default_value_t = defaults::API_LISTEN, value_parser = listen_address)]
     listen: SocketAddr,
 
-    /// Another name or IP address of this node, for its certificate
+    /// Another name or IP address of this collector, for its certificate
     /// (repeatable); only read when the certificate is generated
     #[arg(long = "name")]
     names: Vec<String>,
@@ -43,7 +43,7 @@ pub(crate) struct Args {
 pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
     let directory = args.data_dir.display();
     let first_start = !Store::exists(&args.data_dir);
-    // Never implicitly: a node whose volume is gone must not come back empty.
+    // Never implicitly: a collector whose volume is gone must not come back empty.
     if first_start && !args.init {
         return Err(format!("no configuration in {directory}: use --init to create one").into());
     }
@@ -55,7 +55,7 @@ pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
     let address = listener.local_addr()?;
 
     let (node, output_failure) = Node::start(store, std::io::stdout());
-    eprintln!("node ready: API on https://{address}, data in {directory}");
+    eprintln!("collector ready: API on https://{address}, data in {directory}");
     if first_start {
         eprintln!(
             "to manage it from another machine, take {CERTIFICATE_FILE} and {TOKEN_FILE} \

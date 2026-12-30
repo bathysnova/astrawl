@@ -1,4 +1,4 @@
-//! The commands which read and change the configuration of a node, through its
+//! The commands which read and change the configuration of a collector, through its
 //! API.
 
 mod client;
@@ -218,7 +218,7 @@ pub(crate) struct StatusCommand {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum OutputType {
-    /// JSON lines on the standard output of the node
+    /// JSON lines on the standard output of the collector
     Stdout,
 }
 
@@ -523,7 +523,7 @@ impl<T: Object> Objects<T> {
         if changes.is_empty() {
             return self.done(name, "unchanged", &[], None);
         }
-        let etag = etag.ok_or("the node gave no version")?;
+        let etag = etag.ok_or("the collector gave no version")?;
         let headers = [(header::IF_MATCH, etag.as_str())];
         match self.node.put(&path, &body, &headers).await? {
             Written::Done { targets } => self.done(name, "changed", &changes, Some(targets)),
@@ -593,7 +593,7 @@ fn fields(
         edit(
             object
                 .as_object_mut()
-                .ok_or("unexpected answer of the node")?,
+                .ok_or("unexpected answer of the collector")?,
         )
     }
 }

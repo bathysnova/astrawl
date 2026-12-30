@@ -184,7 +184,7 @@ async fn a_node_which_is_not_there_is_reported() {
 
     let error = cli.fails("status").await;
 
-    assert!(error.contains("cannot reach the node"), "{error}");
+    assert!(error.contains("cannot reach the collector"), "{error}");
 }
 
 #[tokio::test]

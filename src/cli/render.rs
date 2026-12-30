@@ -1,4 +1,4 @@
-//! Prints the answers of a node for people.
+//! Prints the answers of a collector for people.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};

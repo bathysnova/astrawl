@@ -30,7 +30,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run a node: collect, and serve the API
+    /// Run a collector and serve its API
     Start(start::Args),
     /// Print what one subscription receives, to debug a target
     Subscribe(Box<subscribe::Args>),

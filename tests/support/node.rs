@@ -33,7 +33,7 @@ impl TestNode {
         let address = listener.local_addr().expect("address");
         let (node, _) = Node::start(store, std::io::sink());
         let (stop, stopped) = oneshot::channel::<()>();
-        let (token, certificate) = (identity.token.clone(), identity.authority.clone());
+        let (token, certificate) = (identity.token.clone(), identity.certificate.clone());
         let server = tokio::spawn(async move {
             let stop = async {
                 let _ = stopped.await;
@@ -60,7 +60,7 @@ impl TestNode {
         self.address.to_string()
     }
 
-    /// The CA certificate of the node, in PEM.
+    /// The certificate of the node, in PEM.
     pub fn certificate(&self) -> &str {
         &self.certificate
     }

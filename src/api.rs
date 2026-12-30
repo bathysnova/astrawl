@@ -39,10 +39,10 @@ use crate::config::{Name, Object, Output, Settings, SubscriptionList, Target};
 use crate::defaults;
 use crate::duration;
 use crate::node::Node;
-use crate::store::{StoreError, Version};
+use crate::store::StoreError;
 
-pub use crate::identity::{CA_FILE, Identity, TOKEN_FILE};
 pub use client::{Answer, Client};
+pub use security::{CERTIFICATE_FILE, Identity, TOKEN_FILE};
 
 /// Serves the API until `shutdown` completes, then for the requests in progress,
 /// which get [`defaults::API_SHUTDOWN_TIMEOUT`] to end.
@@ -197,13 +197,13 @@ fn in_use(label: &str, name: &str, users: &[String]) -> ApiError {
 }
 
 /// How a version is written in `ETag`, `If-Match` and `If-None-Match`.
-fn etag(version: Version) -> String {
+fn etag(version: u64) -> String {
     format!("\"{version}\"")
 }
 
 /// Refuses a write on an object which is not at the version its headers want.
 /// `*` stands for any existing object.
-fn check_version(headers: &HeaderMap, version: Option<Version>) -> Result<(), ApiError> {
+fn check_version(headers: &HeaderMap, version: Option<u64>) -> Result<(), ApiError> {
     let current = version.map(etag);
     let matches = |name| {
         let wanted = headers.get(name)?;

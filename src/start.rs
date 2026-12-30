@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use astrawl::BoxError;
-use astrawl::api::{self, CA_FILE, Identity, TOKEN_FILE};
+use astrawl::api::{self, CERTIFICATE_FILE, Identity, TOKEN_FILE};
 use astrawl::node::Node;
 use astrawl::store::Store;
 use astrawl::{defaults, duration};
@@ -31,7 +31,7 @@ pub(crate) struct Args {
     listen: SocketAddr,
 
     /// Another name or IP address of this node, for its certificate
-    /// (repeatable); the last ones given are kept
+    /// (repeatable); only read when the certificate is generated
     #[arg(long = "name")]
     names: Vec<String>,
 
@@ -58,7 +58,7 @@ pub(crate) async fn run(args: Args) -> Result<(), BoxError> {
     eprintln!("node ready: API on https://{address}, data in {directory}");
     if first_start {
         eprintln!(
-            "to manage it from another machine, take {CA_FILE} and {TOKEN_FILE} \
+            "to manage it from another machine, take {CERTIFICATE_FILE} and {TOKEN_FILE} \
              from there"
         );
     }

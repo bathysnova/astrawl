@@ -172,22 +172,23 @@ fn names_are_restricted() {
 }
 
 #[test]
-fn removed_objects_leave_a_tombstone_and_only_changes_get_a_new_version() {
+fn only_changes_get_a_new_version_and_none_is_given_twice() {
     let directory = Directory::new();
     let mut store = filled(&directory);
-    let version =
-        |kind: &str, name: &str| directory.object(kind, name)["version"]["clock"].as_u64();
+    let version = |kind: &str, name: &str| directory.object(kind, name)["version"].as_u64();
     let output = version("outputs", "stdout");
     let target = version("targets", "leaf");
+    let targets = store.config().targets.clone();
 
     store.update(|config| config.targets.clear()).unwrap();
-
-    let removed = directory.object("targets", "leaf");
-    assert!(removed["value"].is_null());
-    assert!(removed["version"]["clock"].as_u64() > target);
-    assert_eq!(version("outputs", "stdout"), output);
+    assert!(directory.object("targets", "leaf").is_null());
     drop(store);
-    assert!(directory.open().config().targets.is_empty());
+    let mut store = directory.open();
+    store.update(|config| config.targets = targets).unwrap();
+
+    // Even after a restart, or a client could overwrite what it never read.
+    assert!(version("targets", "leaf") > target);
+    assert_eq!(version("outputs", "stdout"), output);
 }
 
 #[test]

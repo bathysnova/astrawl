@@ -38,8 +38,7 @@ astrawl output add prom --type prometheus --url URL [--username NAME
 - Credentials are refused over `http`, sealed on disk and never returned by the
   API. A URL holding a password is refused.
 - Redirects are not followed: they could send data and credentials elsewhere.
-- `config.json` moves to format 6 and the replicated object changes, so all nodes
-  must be upgraded together.
+- `config.json` moves to format 7.
 
 As for targets, whoever holds the API token can point an output at another
 machine and receive its credentials.

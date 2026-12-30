@@ -36,9 +36,10 @@ pub struct Collection {
     pub error: Option<String>,
     /// Milliseconds since the Unix epoch of the next attempt, after a failure.
     pub retry_at: Option<u64>,
-    /// The whole state is not only received, but written out.
-    #[serde(skip)]
-    written: bool,
+    /// As [`Collection::synced`], and the whole state is also written to the
+    /// output, which may lag behind. Only then can another collector of the
+    /// same target be stopped without losing data.
+    pub written: bool,
 }
 
 impl Collection {

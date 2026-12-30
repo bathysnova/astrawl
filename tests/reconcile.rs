@@ -453,6 +453,33 @@ async fn a_stopping_node_writes_everything_it_received() {
 }
 
 #[tokio::test]
+async fn a_blocked_output_shows_synced_without_written() {
+    let fake = FakeTarget::start().await;
+    let directory = Directory::new();
+    let gate = Gate::default();
+    let mut store = directory.open();
+    let wanted = config(&fake);
+    store.update(|config| *config = wanted).expect("saved");
+    let (node, _failure) = Node::start(store, gate.clone());
+    // Whether every collection of the node is synced, and whether it is written.
+    let told = || {
+        let status = node.status();
+        let all: Vec<_> = status.targets.values().flat_map(|l| l.values()).collect();
+        (
+            !all.is_empty() && all.iter().all(|c| c.synced),
+            !all.is_empty() && all.iter().all(|c| c.written),
+        )
+    };
+
+    eventually(10, async || told().0).await;
+    assert_eq!(told(), (true, false));
+
+    gate.open();
+    eventually(10, async || told() == (true, true)).await;
+    soon(node.stop()).await;
+}
+
+#[tokio::test]
 async fn a_stopped_collection_ends_its_call_on_the_target() {
     let mut tap = start(|_| {}).await;
     tap.expect_data("system", &["stdout"]).await;
